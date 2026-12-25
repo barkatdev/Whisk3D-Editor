@@ -1,0 +1,83 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: "CPU types (arm64 = almost every phone)"
+        type: choice
+        default: arm64
+        options: [arm64, "arm64 arm32", "arm64 arm32 amd64"]
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Apply the changes
+        run: |
+          P=whisk3d-changes.patch
+          if [ ! -f "$P" ]; then echo "::error::$P is missing from the repo root"; exit 1; fi
+          if patch -p1 -R -f -s --dry-run < "$P" > /dev/null 2>&1; then
+            echo "Changes are already in the source."
+          elif patch -p1 -f --forward --dry-run < "$P"; then
+            patch -p1 -f --forward --no-backup-if-mismatch < "$P"
+          else
+            echo "::error::The patch does not match this version of the code. Nothing was built."; exit 1
+          fi
+
+      - name: Test the new geometry code
+        run: |
+          g++ -std=c++03 -Ilibs/Whisk3DCore tools/tests/simple_modifiers_test.cpp \
+            libs/Whisk3DCore/edit/SimpleModifiers.cpp libs/Whisk3DCore/math/Vector3.cpp -o /tmp/smt
+          /tmp/smt
+
+      - name: Make sure SDL2 is there
+        run: |
+          if [ ! -f thirdparty/SDL2/Android.mk ]; then
+            rm -rf thirdparty/SDL2
+            git clone --depth 1 --branch release-2.30.9 https://github.com/libsdl-org/SDL.git thirdparty/SDL2
+          fi
+          mkdir -p platform/android/app/src/main/java/org/libsdl/app
+          for f in thirdparty/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java; do
+            dst="platform/android/app/src/main/java/org/libsdl/app/$(basename "$f")"
+            [ -f "$dst" ] || cp "$f" "$dst"
+          done
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.9"
+          cache-provider: basic
+
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK" --licenses > /dev/null
+          "$SDK" "platforms;android-36" "ndk;27.2.12479018" > /dev/null
+
+      - name: Create the Gradle wrapper if it is missing
+        working-directory: platform/android
+        run: |
+          [ -f gradle/wrapper/gradle-wrapper.jar ] || gradle wrapper --gradle-version 8.9
+          chmod +x gradlew
+
+      - name: Build
+        run: |
+          export ANDROID_NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export W3D_JOBS="$(nproc)"
+          bash platform/android/build_android.sh ${{ inputs.abis }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisk3d-apk
+          path: platform/android/app/distribution/**/*.apk
+          if-no-files-found: error

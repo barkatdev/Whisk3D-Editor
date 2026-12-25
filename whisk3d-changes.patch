@@ -1,0 +1,1146 @@
+--- /dev/null
++++ b/docs/HANDOFF.md
+@@ -0,0 +1,86 @@
++# Handoff: modifiers and "Delete Faces" thickness
++
++## How the app works
++
++Whisk3D is a C++ 3D/2D editor and small game engine on SDL2 with its own UI toolkit.
++
++| Folder | Contents |
++|---|---|
++| `main/app` | entry point, main loop (`main.cpp`), input, shortcuts |
++| `main/ui` | viewports, panels, pop-ups (the "last operation" cards are in `ui/ViewPorts/PopUp`) |
++| `main/undo` | undo / redo |
++| `main/io`, `main/importers` | project save, game export, media, OBJ / FBX / glTF |
++| `libs/Whisk3DCore` (submodule) | scene objects, mesh, edit operations, rendering, physics, Lua |
++| `libs/WhiskUI` (submodule) | widgets |
++| `platform/*` | per-system builds |
++
++A mesh keeps polygons (`faces3d`, quads and n-gons) plus render arrays made by `GenerateRender()`.
++Vertices at the same place are linked by `posRep`; UV and color layers are stored per face corner.
++Modifiers never edit the mesh: `Mesh_ApplyStack` (`edit/MeshEdit.cpp`) turns it into a `PolyMesh`,
++runs each modifier in order and builds the mesh that is drawn. Apply bakes one of them.
++A `.w3d` project is a ZIP; the scene is JSON (`main/io/SaveW3D.cpp`,
++`Core/importers/import_w3d.cpp`). Design rules: `docs/decisiones.md`.
++
++## Features (from the README and the code; not run here)
++
++- Modeling: object and edit mode, extrude, inset, bevel, loop cut, merge, dissolve, rip,
++  subdivide, recalculate normals, snap, proportional editing, box / circle select, sculpt.
++- Modifiers that already existed: Screw, Mirror, Array, Curve, Subdivision Surface, Decimate,
++  Wireframe, Displace, Boolean, Culling (Occlusion), Scatter, Armature.
++- UV editor and unwrapping; vertex, weight and texture paint; materials, shaders.
++- Armatures, pose mode, timeline, curves editor, vertex animation.
++- Rendering: OpenGL, GLES2, Vulkan; CPU and GPU ray tracing.
++- Games: Lua scripts and IDE, physics, particles, sound, LOD, streaming, export to Linux/Android/web.
++- Video / strip editing, 2D UI editor.
++- MCP server (`docs/mcp.md`).
++
++## What changed
++
++New modifiers (`edit/SimpleModifiers.{h,cpp}`):
++
++| Modifier | Settings (default) | Notes |
++|---|---|---|
++| Solidify | Thickness (0), Offset (-1 = inwards), Even Thickness, Fill Rim | rim copies the UVs of the open edge; no self-intersection check |
++| Weld | Distance (0.001) | averages vertices closer than the distance (chains are not followed) |
++| Triangulate | none | ear clipping, handles concave faces |
++| Smooth | Factor (0.5), Iterations (1) | moves open borders too |
++
++Delete Faces thickness: after X > Faces in edit mode, a card "Delete Faces" appears (bottom left,
++folded like the other operation cards: tap the title). Thickness starts at 0. It thickens the whole
++connected part that touched the deleted faces, inwards. `Mesh::SolidifyEdit` adds geometry in place,
++so UV maps, color layers, materials and sharp / seam marks are kept. Normals are recalculated once
++thickness is above 0.
++Undo: first Ctrl+Z removes the thickness, the second brings the faces back.
++
++Files touched: `Modifier.h`, `MeshEdit.cpp`, `Mesh.h`, `import_w3d.cpp`, `SaveW3D.cpp`,
++`PropsMeshModifiers.cpp`, `Properties.h`, `RedoMeshPanel.{h,cpp}`, `LayoutInput.cpp`,
++`CompileGame.cpp`, `test/commands/Objects.cpp` (`modadd solidify|weld|triangulate|smooth`),
++`Whisk3D.mmp`, `res/languages/es.txt`.
++
++## Tested
++
++- `tools/tests/simple_modifiers_test.cpp`: the four operations (C++03, passes).
++- `SolidifyEdit` compiled into a temporary stand-in `Mesh` with AddressSanitizer: a flat shaded
++  cylinder without its lid becomes a closed solid.
++- Syntax check of all `.cpp` under `main` and `libs` (third party excluded) with **stub** SDL/OpenGL
++  headers: no errors that the original code did not already have with the same stubs.
++
++## Not tested
++
++- No real compile or link, no APK build, the app was never run.
++- The panel on screen, touch use, undo / redo, save and reload, Apply of the new modifiers.
++- Symbian, 3DS, Dreamcast, web and desktop builds.
++- Translations other than Spanish (the new labels show in English).
++
++## Check on a phone
++
++1. Add a cylinder, Edit Mode, select the top face, Delete > Faces.
++2. Open the "Delete Faces" card, raise Thickness: a wall and a floor appear inside.
++3. Undo twice, redo twice.
++4. Repeat with a textured, smooth shaded cylinder.
++5. Add each new modifier, save, reopen, Apply.
++
++## Next ideas
++
++Bevel modifier (the edit-mode Bevel exists), Cast, Simple Deform, merging the two undo steps,
++keyframes for the new settings.
+--- a/libs/Whisk3DCore/edit/MeshEdit.cpp
++++ b/libs/Whisk3DCore/edit/MeshEdit.cpp
+@@ -161,7 +161,7 @@
+ // QUE borrar; la SELECCION se lee del MODO ACTUAL (EditSelectMode). Borrar caras
+ // se lleva sus aristas y vertices sin uso. Borrar vertices o aristas puede dejar
+ // bordes sueltos. Compacta la geometria de render y conserva sus capas.
+-void Mesh::DeleteSelectionEdit(int deleteType, bool noRests) {
++void Mesh::DeleteSelectionEdit(int deleteType, bool noRests, std::vector<Vector3>* deletedCorners) {
+     EnsureEdit();
+     if (!edit || !vertex) return;
+     EditMesh* e = edit;
+@@ -215,6 +215,14 @@
+     if (deleteType == SelFace && std::find(ofF.begin(), ofF.end(), 1) == ofF.end()) return;
+     UninstantiateData(W3DMD_ALL);  // La selección ya está resuelta. Copiar antes de modificar la geometría compartida.
+     UndoCaptureMeshGeo(this);
++    if (deletedCorners)
++        for (size_t f = 0; f < faces3d.size(); f++) {
++            if (!ofF[f]) continue;
++            const std::vector<int>& idx = faces3d[f].idx;
++            for (size_t c = 0; c < idx.size(); c++)
++                if (idx[c] >= 0 && idx[c] < nV)
++                    deletedCorners->push_back(Vector3(vertex[idx[c]*3], vertex[idx[c]*3+1], vertex[idx[c]*3+2]));
++        }
+ 
+     // ---- 2) aristas cubiertas por una cara VIVA (no se vuelven sueltas) ----
+     std::set<std::pair<int,int> > live;
+@@ -4832,6 +4840,10 @@
+     if (md->type == ModifierType::CullingTri) return false; // PVS: override de INDICES en el render, no gen (W3dPVSSync)
+     if (md->type == ModifierType::Curve && (!md->target || md->target->getType() != ObjectType::curve)) return false;
+     if (md->type == ModifierType::Displace && (W3dDisplaceTexturePath(*md).empty() || md->displace.strength == 0.0f)) return false;
++    // at their neutral value these change nothing (the mesh keeps its normals and layers)
++    if (md->type == ModifierType::Solidify && !(md->solidify.thickness > 0.0f)) return false;
++    if (md->type == ModifierType::Weld && !(md->weld.distance > 0.0f)) return false;
++    if (md->type == ModifierType::Smooth && (md->smooth.factor == 0.0f || md->smooth.iterations < 0.5f)) return false;
+     if (!md->showViewport) return false;                    // OFF -> NUNCA se calcula
+     if (inEdit && !md->showEdit) return false;              // OFF -> se saltea SOLO en Edit Mode
+     return true;
+@@ -4917,6 +4929,14 @@
+             // (SubdivideLevel), asi que una malla plana sigue facetada y una suave sigue suave.
+         } else if (mod->type == ModifierType::Displace) {
+             DisplacePoly(W, *mod);
++        } else if (mod->type == ModifierType::Solidify) {
++            SolidifyPoly(W, mod->solidify);
++        } else if (mod->type == ModifierType::Weld) {
++            WeldPoly(W, mod->weld);
++        } else if (mod->type == ModifierType::Triangulate) {
++            TriangulatePoly(W);
++        } else if (mod->type == ModifierType::Smooth) {
++            SmoothPoly(W, mod->smooth);
+         } else if (mod->type == ModifierType::Wireframe) {
+             W.weights.clear();
+             WireframePoly(W, mod->wireframe);
+@@ -7986,6 +8006,166 @@
+     e->Recolor();
+ }
+ 
++// Gives thickness to the connected parts of the mesh that touch 'anchors' (the corners of
++// the faces that were just deleted). Works in place like InsetEdit: existing vertices, UV maps,
++// color layers and materials are kept; new corners copy the data of the corner they come from.
++bool Mesh::SolidifyEdit(const SolidifyOptions& o, const std::vector<Vector3>& anchors) {
++    if (!vertex || vertexSize <= 0 || !(o.thickness > 0.0f) || faces3d.empty() || anchors.empty()) return false;
++    const int nV = vertexSize;
++    const bool hasRep = ((int)posRep.size() == nV);
++
++    PolyMesh W;
++    std::map<int,int> topoOf;          // representative vertex -> topological point
++    std::vector<int> repOf;            // and back
++    std::vector<std::vector<int> > gpu; // per face: the render vertex of each corner
++    std::vector<int> polyFace;         // PolyMesh face -> faces3d index
++    std::vector<int> base(faces3d.size(), 0);
++    int corners = 0;
++    for (size_t f = 0; f < faces3d.size(); f++) {
++        const std::vector<int>& idx = faces3d[f].idx;
++        base[f] = corners; corners += (int)idx.size();
++        std::vector<int> ring, g;
++        for (size_t c = 0; c < idx.size(); c++) {
++            const int gi = idx[c];
++            if (gi < 0 || gi >= nV) { ring.clear(); break; }
++            const int r = hasRep ? posRep[gi] : gi;
++            std::map<int,int>::iterator it = topoOf.find(r);
++            if (it == topoOf.end()) {
++                it = topoOf.insert(std::make_pair(r, (int)W.P.size())).first;
++                W.P.push_back(Vector3(vertex[r*3], vertex[r*3+1], vertex[r*3+2]));
++                repOf.push_back(r);
++            }
++            if (!ring.empty() && ring.back() == it->second) continue;
++            ring.push_back(it->second); g.push_back((int)c);
++        }
++        while (ring.size() > 1 && ring.back() == ring.front()) { ring.pop_back(); g.pop_back(); }
++        if (ring.size() < 3) continue;
++        W.F.push_back(ring); gpu.push_back(g); polyFace.push_back((int)f);
++    }
++
++    // flood from the anchors through shared points
++    std::vector<char> reached(W.P.size(), 0);
++    for (size_t a = 0; a < anchors.size(); a++)
++        for (size_t p = 0; p < W.P.size(); p++) {
++            const float x = W.P[p].x - anchors[a].x, y = W.P[p].y - anchors[a].y, z = W.P[p].z - anchors[a].z;
++            if (x*x + y*y + z*z < 1e-10f) reached[p] = 1;
++        }
++    std::vector<char> mask(W.F.size(), 0);
++    for (bool grew = true; grew; ) {
++        grew = false;
++        for (size_t f = 0; f < W.F.size(); f++) {
++            if (mask[f]) continue;
++            bool touch = false;
++            for (size_t c = 0; c < W.F[f].size(); c++) touch = touch || reached[W.F[f][c]];
++            if (!touch) continue;
++            mask[f] = 1; grew = true;
++            for (size_t c = 0; c < W.F[f].size(); c++) reached[W.F[f][c]] = 1;
++        }
++    }
++    if (std::find(mask.begin(), mask.end(), 1) == mask.end()) return false;
++
++    UninstantiateData(W3DMD_ALL);   // copy on write
++    PopulateLayers();
++    SolidifyRecord rec;
++    SolidifyPoly(W, o, &mask, &rec);
++
++    // one new render vertex per (source render vertex) used by the inner shell or the rim
++    std::vector<int> source;          // new render vertex -> render vertex it copies
++    std::vector<int> sourceTopo;      // ...and the topological point it sits on
++    std::map<std::pair<int,int>, int> made;
++    std::vector<MeshFace> added;
++    std::vector<int> addedCorner;     // source corner (layer index) of every new corner
++    std::vector<char> addedInner;
++    for (size_t i = 0; i < rec.corners.size(); i++) {
++        const std::vector<int>& pts = W.F[rec.oldFaces + i];
++        MeshFace mf;
++        for (size_t c = 0; c < pts.size(); c++) {
++            const int pf = rec.corners[i][c].first, pc = rec.corners[i][c].second;
++            const int f = polyFace[pf], corner = gpu[pf][pc];
++            const int gi = faces3d[f].idx[corner];
++            const std::pair<int,int> key(gi, pts[c]);
++            std::map<std::pair<int,int>, int>::iterator it = made.find(key);
++            int v;
++            if (it != made.end()) v = it->second;
++            else if (pts[c] < rec.oldPoints) v = gi;          // rim corner on the outer surface
++            else {
++                v = nV + (int)source.size();
++                source.push_back(gi); sourceTopo.push_back(pts[c]);
++                made[key] = v;
++            }
++            mf.idx.push_back(v);
++            addedCorner.push_back(base[f] + corner);
++            addedInner.push_back(rec.inner[i]);
++        }
++        const int f = polyFace[rec.corners[i][0].first];
++        mf.mat = faces3d[f].mat;
++        mf.smooth = rec.inner[i] ? faces3d[f].smooth : 0;
++        added.push_back(mf);
++    }
++
++    const int newN = nV + (int)source.size();
++    GLfloat* nVtx = new GLfloat[newN*3]; GLbyte* nNor = new GLbyte[newN*3];
++    GLfloat* nUV = new GLfloat[newN*2]; GLubyte* nCol = new GLubyte[newN*4];
++    for (int v = 0; v < newN; v++) {
++        const int from = v < nV ? v : source[v - nV];
++        const int topo = v < nV ? -1 : sourceTopo[v - nV];
++        for (int q = 0; q < 3; q++) nVtx[v*3+q] = vertex[from*3+q];
++        if (topo >= 0) { nVtx[v*3] = W.P[topo].x; nVtx[v*3+1] = W.P[topo].y; nVtx[v*3+2] = W.P[topo].z; }
++        for (int q = 0; q < 3; q++) nNor[v*3+q] = normals ? normals[from*3+q] : (q == 1 ? 127 : 0);
++        for (int q = 0; q < 2; q++) nUV[v*2+q] = uv ? uv[from*2+q] : 0.0f;
++        for (int q = 0; q < 4; q++) nCol[v*4+q] = vertexColor ? vertexColor[from*4+q] : 255;
++    }
++    // move the original surface too (offset other than -1): every render copy of the point
++    for (int gi = 0; gi < nV; gi++) {
++        std::map<int,int>::iterator it = topoOf.find(hasRep ? posRep[gi] : gi);
++        if (it == topoOf.end()) continue;
++        nVtx[gi*3] = W.P[it->second].x; nVtx[gi*3+1] = W.P[it->second].y; nVtx[gi*3+2] = W.P[it->second].z;
++    }
++    // sharp / seam marks are keyed by position: keep them on moved edges, copy them to the inner shell
++    std::set<std::string>* marks[2] = { &sharpEdges, &seamEdges };
++    for (int m = 0; m < 2; m++) {
++        if (marks[m]->empty()) continue;
++        std::set<std::string> result = *marks[m];
++        for (size_t f = 0; f < W.F.size() && f < (size_t)rec.oldFaces; f++) {
++            if (!mask[f]) continue;
++            for (size_t c = 0; c < W.F[f].size(); c++) {
++                const int a = W.F[f][c], b = W.F[f][(c+1) % W.F[f].size()];
++                std::string oa((const char*)&vertex[repOf[a]*3], 12), ob((const char*)&vertex[repOf[b]*3], 12);
++                if (!marks[m]->count(oa < ob ? oa + ob : ob + oa)) continue;
++                result.erase(oa < ob ? oa + ob : ob + oa);
++                for (int shell = 0; shell < 2; shell++) {
++                    int pa = a, pb = b;
++                    if (shell) for (size_t i = 0; i < rec.pointSource.size(); i++) {
++                        if (rec.pointSource[i] == a) pa = rec.oldPoints + (int)i;
++                        if (rec.pointSource[i] == b) pb = rec.oldPoints + (int)i;
++                    }
++                    const float va[3] = { W.P[pa].x, W.P[pa].y, W.P[pa].z }, vb[3] = { W.P[pb].x, W.P[pb].y, W.P[pb].z };
++                    std::string na((const char*)va, 12), nb((const char*)vb, 12);
++                    result.insert(na < nb ? na + nb : nb + na);
++                }
++            }
++        }
++        marks[m]->swap(result);
++    }
++    delete[] vertex; delete[] normals; delete[] uv; delete[] vertexColor;
++    vertex = nVtx; normals = nNor; uv = nUV; vertexColor = nCol; vertexSize = newN;
++    vtxAnimRecipes.clear(); vtxAnimRecipeBase = nV;
++    for (size_t i = 0; i < source.size(); i++) {
++        VtxRecipe rc(source[i], source[i], 0.0f); rc.onlyUV = true; vtxAnimRecipes.push_back(rc);
++    }
++    for (size_t i = 0; i < addedCorner.size(); i++) {
++        AddCornerLayers(this, addedCorner[i]);
++        if (addedInner[i] && !cornerNormal.empty()) {
++            const size_t n = cornerNormal.size() - 3;
++            for (int q = 0; q < 3; q++) cornerNormal[n+q] = (GLbyte)(-(cornerNormal[n+q] < -127 ? -127 : cornerNormal[n+q]));
++        }
++    }
++    faces3d.insert(faces3d.end(), added.begin(), added.end());
++    GenerateRender();
++    std::vector<Vector3> none; RebuildEditSelByPos(none);
++    return true;
++}
++
+ bool Mesh::InsetEdit(const InsetOptions& o, const std::vector<char>& selFace) {
+     if (!vertex || vertexSize <= 0 || selFace.size() != faces3d.size()) return false;
+     UninstantiateData(W3DMD_ALL);   // COW: la op muta la geometria (MeshData.h)
+--- a/libs/Whisk3DCore/edit/Modifier.h
++++ b/libs/Whisk3DCore/edit/Modifier.h
+@@ -4,6 +4,7 @@
+ #include <string>
+ #include <vector>
+ #include "objects/VisSet.h" // metodo "celdas" del Culling por triangulo (dato .w3dvis)
++#include "edit/SimpleModifiers.h" // Solidify / Weld / Triangulate / Smooth
+ 
+ class Object; // el target del Mirror puede ser CUALQUIER objeto de la escena (su world matrix define el plano)
+ class Texture;
+@@ -19,7 +20,7 @@
+ struct ModifierType {
+     // AL FINAL a proposito (los ids viejos no se mueven): CullingTri = culling de la malla
+     // POR TRIANGULO, sector a sector, con datos PRECALCULADOS (PVS estilo PS1). Ver abajo.
+-    enum Enum { Screw = 0, Mirror, Array, SubdivisionSurface, Boolean, Armature, CullingTri, Scatter, Decimate, Wireframe, Displace, Curve };
++    enum Enum { Screw = 0, Mirror, Array, SubdivisionSurface, Boolean, Armature, CullingTri, Scatter, Decimate, Wireframe, Displace, Curve, Solidify, Weld, Triangulate, Smooth };
+ };
+ 
+ struct CurveDeformOptions {
+@@ -148,6 +149,9 @@
+         int decimateFaces; // conteo evaluado, solo para la interfaz
+         WireframeOptions wireframe;
+         DisplaceOptions displace;
++        SolidifyOptions solidify;
++        WeldOptions weld;
++        SmoothOptions smooth;
+         DisplaceImage displaceImage;
+ 
+         // --- SCREW --- barre el perfil (aristas) alrededor de un eje. steps como float (PropFloat entero).
+@@ -320,6 +324,10 @@
+         case ModifierType::Wireframe:          return "Wireframe";
+         case ModifierType::Curve:             return "Curve";
+         case ModifierType::Displace:           return "Displace";
++        case ModifierType::Solidify:           return "Solidify";
++        case ModifierType::Weld:               return "Weld";
++        case ModifierType::Triangulate:        return "Triangulate";
++        case ModifierType::Smooth:             return "Smooth";
+     }
+     return "Modifier";
+ }
+--- /dev/null
++++ b/libs/Whisk3DCore/edit/SimpleModifiers.cpp
+@@ -0,0 +1,275 @@
++#include "edit/SimpleModifiers.h"
++#include <map>
++#include <set>
++#include <math.h>
++
++namespace {
++
++float Dot3(const Vector3& a, const Vector3& b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
++Vector3 Norm3(const Vector3& v) {
++    const float l = sqrtf(Dot3(v, v));
++    return l > 1e-12f ? Vector3(v.x/l, v.y/l, v.z/l) : Vector3(0, 0, 0);
++}
++
++// Newell: valid for n-gons; counter-clockwise faces point towards the viewer
++Vector3 Normal(const PolyMesh& m, const std::vector<int>& r) {
++    Vector3 n(0, 0, 0);
++    for (size_t i = 0; i < r.size(); i++) {
++        const Vector3& a = m.P[r[i]];
++        const Vector3& b = m.P[r[(i+1) % r.size()]];
++        n.x += (a.y-b.y)*(a.z+b.z); n.y += (a.z-b.z)*(a.x+b.x); n.z += (a.x-b.x)*(a.y+b.y);
++    }
++    return Norm3(n);
++}
++
++// makes every per-face array as long as F
++void Fit(PolyMesh& m) {
++    m.Fmat.resize(m.F.size(), 0);
++    m.Fsmooth.resize(m.F.size(), -1);
++    m.Fuv.resize(m.F.size());
++    m.Fcol.resize(m.F.size());
++    PolySrcFit(m);
++    for (size_t f = 0; f < m.F.size(); f++) {
++        m.Fuv[f].resize(m.F[f].size() * 2, 0.0f);
++        m.Fcol[f].resize(m.F[f].size() * 4, 255);
++    }
++}
++
++// appends to 'out' a face whose corners copy the data of corners of faces in 'm'
++void CopyFace(PolyMesh& out, const PolyMesh& m, const std::vector<int>& points,
++              const std::vector<std::pair<int,int> >& from, int smooth, int src) {
++    std::vector<float> uv;
++    std::vector<unsigned char> col;
++    for (size_t i = 0; i < from.size(); i++) {
++        const int f = from[i].first, c = from[i].second;
++        uv.push_back(m.Fuv[f][c*2]); uv.push_back(m.Fuv[f][c*2+1]);
++        for (int q = 0; q < 4; q++) col.push_back(m.Fcol[f][c*4+q]);
++    }
++    out.F.push_back(points);
++    out.Fmat.push_back(m.Fmat[from[0].first]);
++    out.Fsmooth.push_back(smooth);
++    out.Fsrc.push_back(src);
++    out.Fuv.push_back(uv);
++    out.Fcol.push_back(col);
++}
++
++std::pair<int,int> Key(int a, int b) { return a < b ? std::make_pair(a, b) : std::make_pair(b, a); }
++
++// edge list = the previous loose edges (still valid ones) + every face side
++void RebuildEdges(PolyMesh& m) {
++    std::set<std::pair<int,int> > e;
++    for (size_t i = 0; i < m.E.size(); i++)
++        if (m.E[i].first != m.E[i].second) e.insert(Key(m.E[i].first, m.E[i].second));
++    for (size_t f = 0; f < m.F.size(); f++)
++        for (size_t i = 0; i < m.F[f].size(); i++) {
++            const int a = m.F[f][i], b = m.F[f][(i+1) % m.F[f].size()];
++            if (a != b) e.insert(Key(a, b));
++        }
++    m.E.assign(e.begin(), e.end());
++}
++
++} // namespace
++
++void SolidifyPoly(PolyMesh& m, const SolidifyOptions& o, const std::vector<char>* mask,
++                  SolidifyRecord* record) {
++    SolidifyRecord local;
++    SolidifyRecord& rec = record ? *record : local;
++    rec.oldPoints = (int)m.P.size();
++    rec.oldFaces = (int)m.F.size();
++    rec.pointSource.clear(); rec.corners.clear(); rec.inner.clear();
++    if (!(o.thickness > 0.0f) || m.F.empty()) return;
++    Fit(m);
++    const size_t np = m.P.size(), nf = m.F.size();
++
++    std::vector<char> use(nf, 0);
++    std::vector<Vector3> fn(nf, Vector3(0, 0, 0));
++    std::vector<Vector3> vn(np, Vector3(0, 0, 0));
++    std::vector<std::vector<int> > around(np);
++    std::map<std::pair<int,int>, int> edgeUses;
++    for (size_t f = 0; f < nf; f++) {
++        const std::vector<int>& r = m.F[f];
++        if (r.size() < 3 || (mask && (f >= mask->size() || !(*mask)[f]))) continue;
++        use[f] = 1;
++        fn[f] = Normal(m, r);
++        for (size_t i = 0; i < r.size(); i++) {
++            const int v = r[i], next = r[(i+1) % r.size()], prev = r[(i+r.size()-1) % r.size()];
++            const float d = Dot3(Norm3(m.P[next] - m.P[v]), Norm3(m.P[prev] - m.P[v]));
++            const float angle = acosf(d > 1.0f ? 1.0f : d < -1.0f ? -1.0f : d);
++            vn[v] = vn[v] + fn[f] * angle;
++            around[v].push_back((int)f);
++            if (v != next) edgeUses[Key(v, next)]++;
++        }
++    }
++
++    const float side = o.offset > 1.0f ? 1.0f : o.offset < -1.0f ? -1.0f : o.offset;
++    const float outer = o.thickness * (side + 1.0f) * 0.5f;
++    const float inner = o.thickness * (side - 1.0f) * 0.5f;
++    std::vector<int> copy(np, -1);
++    for (size_t v = 0; v < np; v++) {
++        if (around[v].empty()) continue;
++        Vector3 dir = Norm3(vn[v]);
++        if (o.even) {
++            // shortest vector that moves 1 unit away from every face around the vertex
++            Vector3 e(0, 0, 0);
++            for (int it = 0; it < 40; it++)
++                for (size_t k = 0; k < around[v].size(); k++) {
++                    const Vector3& n = fn[around[v][k]];
++                    e = e + n * (1.0f - Dot3(n, e));
++                }
++            const float l = sqrtf(Dot3(e, e));
++            if (l > 1e-6f) dir = l > 4.0f ? e * (4.0f / l) : e;   // (cap for needle corners)
++        }
++        const Vector3 p = m.P[v];
++        copy[v] = (int)m.P.size();
++        m.P.push_back(p + dir * inner);
++        m.P[v] = p + dir * outer;
++        rec.pointSource.push_back((int)v);
++    }
++    for (PolyMesh::WeightChannels::iterator w = m.weights.begin(); w != m.weights.end(); ++w) {
++        w->second.resize(np, 0.0f);
++        for (size_t i = 0; i < rec.pointSource.size(); i++) w->second.push_back(w->second[rec.pointSource[i]]);
++    }
++
++    // inner shell: same faces, reversed winding
++    for (size_t f = 0; f < nf; f++) {
++        if (!use[f]) continue;
++        std::vector<int> pts;
++        std::vector<std::pair<int,int> > from;
++        for (int c = (int)m.F[f].size() - 1; c >= 0; c--) {
++            pts.push_back(copy[m.F[f][c]]);
++            from.push_back(std::make_pair((int)f, c));
++        }
++        CopyFace(m, m, std::vector<int>(pts), from, m.Fsmooth[f], -1);
++        rec.corners.push_back(from);
++        rec.inner.push_back(1);
++    }
++    // rim: one flat quad per open edge a->b, wound b->a so it matches both shells
++    if (o.rim)
++        for (size_t f = 0; f < nf; f++) {
++            if (!use[f]) continue;
++            const int n = (int)m.F[f].size();
++            for (int c = 0; c < n; c++) {
++                const int d = (c + 1) % n;
++                const int a = m.F[f][c], b = m.F[f][d];
++                if (a == b || edgeUses[Key(a, b)] != 1) continue;
++                std::vector<int> pts;
++                pts.push_back(b); pts.push_back(a); pts.push_back(copy[a]); pts.push_back(copy[b]);
++                std::vector<std::pair<int,int> > from;
++                from.push_back(std::make_pair((int)f, d)); from.push_back(std::make_pair((int)f, c));
++                from.push_back(std::make_pair((int)f, c)); from.push_back(std::make_pair((int)f, d));
++                CopyFace(m, m, pts, from, 0, -1);
++                rec.corners.push_back(from);
++                rec.inner.push_back(0);
++            }
++        }
++    RebuildEdges(m);
++}
++
++void WeldPoly(PolyMesh& m, const WeldOptions& o) {
++    if (!(o.distance > 0.0f) || m.P.empty()) return;
++    Fit(m);
++    const size_t np = m.P.size();
++    // sweep along X so only nearby points are compared
++    std::multimap<float, int> order;
++    for (size_t i = 0; i < np; i++) order.insert(std::make_pair(m.P[i].x, (int)i));
++    std::vector<int> to(np, -1);
++    std::vector<Vector3> sum;
++    std::vector<int> count;
++    for (std::multimap<float,int>::iterator a = order.begin(); a != order.end(); ++a) {
++        const int i = a->second;
++        if (to[i] >= 0) continue;
++        to[i] = (int)sum.size();
++        sum.push_back(m.P[i]);
++        count.push_back(1);
++        std::multimap<float,int>::iterator b = a;
++        for (++b; b != order.end() && b->first - a->first <= o.distance; ++b) {
++            const int j = b->second;
++            if (to[j] >= 0) continue;
++            const Vector3 d = m.P[j] - m.P[i];
++            if (Dot3(d, d) > o.distance * o.distance) continue;
++            to[j] = to[i];
++            sum[to[i]] = sum[to[i]] + m.P[j];
++            count[to[i]]++;
++        }
++    }
++    if (sum.size() == np) return;   // nothing to weld
++
++    PolyMesh out;
++    for (size_t f = 0; f < m.F.size(); f++) {
++        std::vector<int> pts;
++        std::vector<std::pair<int,int> > from;
++        for (size_t c = 0; c < m.F[f].size(); c++) {
++            const int v = to[m.F[f][c]];
++            if (!pts.empty() && pts.back() == v) continue;
++            pts.push_back(v);
++            from.push_back(std::make_pair((int)f, (int)c));
++        }
++        while (pts.size() > 1 && pts.back() == pts.front()) { pts.pop_back(); from.pop_back(); }
++        if (pts.size() >= 3) CopyFace(out, m, pts, from, m.Fsmooth[f], m.Fsrc[f]);
++    }
++    m.P.clear();
++    for (size_t i = 0; i < sum.size(); i++) m.P.push_back(sum[i] * (1.0f / (float)count[i]));
++    for (size_t i = 0; i < m.E.size(); i++) m.E[i] = std::make_pair(to[m.E[i].first], to[m.E[i].second]);
++    m.F.swap(out.F); m.Fmat.swap(out.Fmat); m.Fsmooth.swap(out.Fsmooth); m.Fsrc.swap(out.Fsrc);
++    m.Fuv.swap(out.Fuv); m.Fcol.swap(out.Fcol); m.Fcorner.clear();
++    m.weights.clear();
++    RebuildEdges(m);
++}
++
++void TriangulatePoly(PolyMesh& m) {
++    Fit(m);
++    PolyMesh out;
++    for (size_t f = 0; f < m.F.size(); f++) {
++        if (m.F[f].size() < 3) continue;
++        const Vector3 n = Normal(m, m.F[f]);
++        std::vector<int> left;   // corners still in the polygon
++        for (size_t c = 0; c < m.F[f].size(); c++) left.push_back((int)c);
++        while (left.size() >= 3) {
++            const size_t k = left.size();
++            size_t ear = 0;      // fallback for degenerate polygons: clip the first corner
++            for (size_t i = 0; i < k && k > 3; i++) {
++                const Vector3 a = m.P[m.F[f][left[(i+k-1)%k]]], b = m.P[m.F[f][left[i]]],
++                              c = m.P[m.F[f][left[(i+1)%k]]];
++                if (Dot3(Vector3::Cross(b - a, c - a), n) <= 1e-12f) continue;   // reflex
++                bool empty = true;
++                for (size_t j = 0; j < k && empty; j++) {
++                    if (j == i || j == (i+k-1)%k || j == (i+1)%k) continue;
++                    const Vector3 p = m.P[m.F[f][left[j]]];
++                    if (Dot3(Vector3::Cross(b - a, p - a), n) >= 0 && Dot3(Vector3::Cross(c - b, p - b), n) >= 0 &&
++                        Dot3(Vector3::Cross(a - c, p - c), n) >= 0) empty = false;
++                }
++                if (empty) { ear = i; break; }
++            }
++            const int ids[3] = { left[(ear+k-1)%k], left[ear], left[(ear+1)%k] };
++            std::vector<int> pts;
++            std::vector<std::pair<int,int> > from;
++            for (int q = 0; q < 3; q++) {
++                pts.push_back(m.F[f][ids[q]]);
++                from.push_back(std::make_pair((int)f, ids[q]));
++            }
++            CopyFace(out, m, pts, from, m.Fsmooth[f], m.Fsrc[f]);
++            left.erase(left.begin() + ear);
++        }
++    }
++    m.F.swap(out.F); m.Fmat.swap(out.Fmat); m.Fsmooth.swap(out.Fsmooth); m.Fsrc.swap(out.Fsrc);
++    m.Fuv.swap(out.Fuv); m.Fcol.swap(out.Fcol); m.Fcorner.clear();
++    RebuildEdges(m);
++}
++
++void SmoothPoly(PolyMesh& m, const SmoothOptions& o) {
++    int iterations = (int)(o.iterations + 0.5f);
++    if (iterations > 100) iterations = 100;
++    if (iterations <= 0 || o.factor == 0.0f || m.P.empty()) return;
++    std::vector<std::pair<int,int> > edges = m.E;
++    for (int it = 0; it < iterations; it++) {
++        std::vector<Vector3> sum(m.P.size(), Vector3(0, 0, 0));
++        std::vector<int> count(m.P.size(), 0);
++        for (size_t e = 0; e < edges.size(); e++) {
++            const int a = edges[e].first, b = edges[e].second;
++            sum[a] = sum[a] + m.P[b]; count[a]++;
++            sum[b] = sum[b] + m.P[a]; count[b]++;
++        }
++        for (size_t v = 0; v < m.P.size(); v++)
++            if (count[v]) m.P[v] = m.P[v] + (sum[v] * (1.0f / (float)count[v]) - m.P[v]) * o.factor;
++    }
++}
+--- /dev/null
++++ b/libs/Whisk3DCore/edit/SimpleModifiers.h
+@@ -0,0 +1,34 @@
++#ifndef W3D_SIMPLEMODIFIERS_H
++#define W3D_SIMPLEMODIFIERS_H
++// Solidify, Weld, Triangulate and Smooth on a PolyMesh. Pure geometry (no Mesh, no UI),
++// so it can be tested on its own: tools/tests/simple_modifiers_test.cpp.  C++03.
++#include <vector>
++#include <utility>
++#include "edit/PolyMesh.h"
++
++struct SolidifyOptions {
++    float thickness;  // 0 = no change
++    float offset;     // -1 = grow inwards (original surface stays), 0 = centred, 1 = outwards
++    bool even;        // keep the wall width constant at sharp corners
++    bool rim;         // close open borders with side faces
++    SolidifyOptions() : thickness(0.0f), offset(-1.0f), even(true), rim(true) {}
++};
++struct WeldOptions { float distance; WeldOptions() : distance(0.001f) {} };
++struct SmoothOptions { float factor, iterations; SmoothOptions() : factor(0.5f), iterations(1.0f) {} };
++
++// what Solidify added, so an editable mesh can be grown in place
++struct SolidifyRecord {
++    int oldPoints, oldFaces;
++    std::vector<int> pointSource;  // for each new point: the point it was copied from
++    // for each new face, for each corner: (source face, source corner)
++    std::vector<std::vector<std::pair<int,int> > > corners;
++    std::vector<char> inner;       // for each new face: 1 = inner shell, 0 = rim
++};
++
++// mask (optional, one per face): only those faces get thickness
++void SolidifyPoly(PolyMesh& mesh, const SolidifyOptions& options,
++                  const std::vector<char>* mask = 0, SolidifyRecord* record = 0);
++void WeldPoly(PolyMesh& mesh, const WeldOptions& options);
++void TriangulatePoly(PolyMesh& mesh);
++void SmoothPoly(PolyMesh& mesh, const SmoothOptions& options);
++#endif
+--- a/libs/Whisk3DCore/importers/import_w3d.cpp
++++ b/libs/Whisk3DCore/importers/import_w3d.cpp
+@@ -2168,6 +2168,10 @@
+     if (t == "decimate") return ModifierType::Decimate;
+     if (t == "wireframe") return ModifierType::Wireframe;
+     if (t == "displace") return ModifierType::Displace;
++    if (t == "solidify") return ModifierType::Solidify;
++    if (t == "weld")    return ModifierType::Weld;
++    if (t == "triangulate") return ModifierType::Triangulate;
++    if (t == "smooth")  return ModifierType::Smooth;
+     if (t == "boolean") return ModifierType::Boolean;
+     if (t == "cullingtri") return ModifierType::CullingTri;
+     if (t == "scatter") return ModifierType::Scatter;
+@@ -2240,6 +2244,17 @@
+             d.midlevel = (std::max)(0.0f, (std::min)(1.0f, JF(e, "midlevel", d.midlevel)));
+             d.group = JS(e, "vertexGroup", "");
+             d.invertGroup = JB(e, "invertGroup", d.invertGroup);
++        } else if (type == ModifierType::Solidify) {
++            SolidifyOptions& o = md->solidify;
++            o.thickness = (std::max)(0.0f, JF(e, "thickness", o.thickness));
++            o.offset = (std::max)(-1.0f, (std::min)(1.0f, JF(e, "offset", o.offset)));
++            o.even = JB(e, "even", o.even);
++            o.rim = JB(e, "rim", o.rim);
++        } else if (type == ModifierType::Weld) {
++            md->weld.distance = (std::max)(0.0f, JF(e, "distance", md->weld.distance));
++        } else if (type == ModifierType::Smooth) {
++            md->smooth.factor = (std::max)(-1.0f, (std::min)(1.0f, JF(e, "factor", md->smooth.factor)));
++            md->smooth.iterations = (std::max)(0.0f, (std::min)(100.0f, JF(e, "iterations", md->smooth.iterations)));
+         } else if (type == ModifierType::Wireframe) {
+             WireframeOptions& w = md->wireframe;
+             w.thickness = (std::max)(0.0f, JF(e, "thickness", w.thickness));
+--- a/libs/Whisk3DCore/objects/Mesh.h
++++ b/libs/Whisk3DCore/objects/Mesh.h
+@@ -1268,7 +1268,9 @@
+         // Reconstruye la malla de render (preserva UV/normales) e invalida el edit.
+         // noRests = true: lo que SOLO usaban las caras borradas (sus aristas y sus vertices) se va con ellas, no queda
+         // como lineas ni puntos sueltos. Lo usa Separar (P): el pedazo se va entero a la malla nueva.
+-        void DeleteSelectionEdit(int mode, bool noRests = false);
++        void DeleteSelectionEdit(int mode, bool noRests = false, std::vector<Vector3>* deletedCorners = 0);
++        // thickness for the parts touching 'anchors' (MeshEdit.cpp)
++        bool SolidifyEdit(const struct SolidifyOptions& o, const std::vector<Vector3>& anchors);
+ 
+         bool DeleteEdgeLoopEdit(); // Delete > Edge Loops: disuelve el loop seleccionado (inverso del loop cut)
+         bool DissolveVerticesEdit();
+--- a/main/io/CompileGame.cpp
++++ b/main/io/CompileGame.cpp
+@@ -1821,6 +1821,7 @@
+     "${CORE}/importers/import_wobj.cpp",  // mallas .obj referenciadas (proyectos viejos)
+     "${CORE}/edit/MeshEdit.cpp",          // genera la malla de render (modificadores, bordes, PVS)
+     "${CORE}/edit/Wireframe.cpp",         // modificador de malla Wireframe
++    "${CORE}/edit/SimpleModifiers.cpp",   // Solidify / Weld / Triangulate / Smooth
+     "${CORE}/edit/BooleanMod.cpp",        // BooleanPoly: el modificador booleano de Mesh_ApplyStack
+     "${CORE}/edit/ScatterMod.cpp",        // W3dScatterRun: el modificador Scatter (copias de otros objetos sobre la malla)
+     "${CORE}/edit/Decimate.cpp",
+--- a/main/io/SaveW3D.cpp
++++ b/main/io/SaveW3D.cpp
+@@ -1816,6 +1816,10 @@
+         case ModifierType::Decimate:           return "decimate";
+         case ModifierType::Wireframe:          return "wireframe";
+         case ModifierType::Displace:           return "displace";
++        case ModifierType::Solidify:           return "solidify";
++        case ModifierType::Weld:               return "weld";
++        case ModifierType::Triangulate:        return "triangulate";
++        case ModifierType::Smooth:             return "smooth";
+     }
+     return NULL;   // Armature va aparte (modArmature); un tipo nuevo se agrega aca y en el lector
+ }
+@@ -1876,6 +1880,16 @@
+             s += ", \"midlevel\": "; JNum(s, d.midlevel);
+             s += ", \"vertexGroup\": "; JEsc(s, d.group);
+             s += ", \"invertGroup\": "; s += d.invertGroup ? "true" : "false";
++        } else if (md->type == ModifierType::Solidify) {
++            s += ", \"thickness\": "; JNum(s, md->solidify.thickness);
++            s += ", \"offset\": "; JNum(s, md->solidify.offset);
++            s += ", \"even\": "; s += md->solidify.even ? "true" : "false";
++            s += ", \"rim\": "; s += md->solidify.rim ? "true" : "false";
++        } else if (md->type == ModifierType::Weld) {
++            s += ", \"distance\": "; JNum(s, md->weld.distance);
++        } else if (md->type == ModifierType::Smooth) {
++            s += ", \"factor\": "; JNum(s, md->smooth.factor);
++            s += ", \"iterations\": "; JNum(s, md->smooth.iterations);
+         } else if (md->type == ModifierType::Wireframe) {
+             const WireframeOptions& w = md->wireframe;
+             s += ", \"thickness\": "; JNum(s, w.thickness);
+--- a/main/test/commands/Objects.cpp
++++ b/main/test/commands/Objects.cpp
+@@ -1151,7 +1151,9 @@
+         std::string t; ss >> t;
+         int type = (t=="screw")?0:(t=="mirror")?1:(t=="array")?2:(t=="subsurf")?3:(t=="boolean")?4:(t=="cullingtri")?(int)ModifierType::CullingTri:
+                    (t=="scatter")?(int)ModifierType::Scatter:(t=="wireframe")?(int)ModifierType::Wireframe:
+-                   (t=="displace")?(int)ModifierType::Displace:-1;
++                   (t=="displace")?(int)ModifierType::Displace:(t=="solidify")?(int)ModifierType::Solidify:
++                   (t=="weld")?(int)ModifierType::Weld:(t=="triangulate")?(int)ModifierType::Triangulate:
++                   (t=="smooth")?(int)ModifierType::Smooth:-1;
+         if (type < 0) { err = "tipo de modificador desconocido: '" + t + "'"; return false; }
+         UndoModAdd(m, type); m->GenerateMeshModified(); return true; // la MISMA puerta que el boton Add (deja paso de undo)
+     }
+--- a/main/ui/ViewPorts/LayoutInput.cpp
++++ b/main/ui/ViewPorts/LayoutInput.cpp
+@@ -6344,7 +6344,10 @@
+         g_redraw = true; return;
+     }
+     int dt = (aId == 361) ? SelVertex : (aId == 362) ? SelEdge : SelFace;
+-    ((Mesh*)g_editMesh)->DeleteSelectionEdit(dt);
++    RedoMeshPanelClose();
++    std::vector<Vector3> deleted;
++    ((Mesh*)g_editMesh)->DeleteSelectionEdit(dt, false, dt == SelFace ? &deleted : NULL);
++    if (dt == SelFace) OpenRedoDeleteFacesPanel((Mesh*)g_editMesh, deleted);
+     g_redraw = true;
+ }
+ 
+--- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
++++ b/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
+@@ -8,6 +8,10 @@
+ #include "ViewPorts/LayoutTree.h"  // aviso de destruccion de viewports (vpCreator)
+ #include "WhiskUI/widgets/PopupMenu.h"          // MenuScreenW / MenuScreenH (tamano ventana)
+ #include "edit/MeshEdit.h"              // InsetOptions (el panel "Inset Faces")
++#include "edit/SimpleModifiers.h"       // SolidifyOptions (panel "Delete Faces")
++#include "Undo.h"
++#include "variables.h"
++extern void W3dTouchedChanges();         // Properties.cpp
+ #include "ViewPorts/Pick3D.h"           // InsetRedoApply / InsetCurrentOptions
+ 
+ // la malla que el panel esta editando + un espejo float de los vertices (los
+@@ -20,6 +24,29 @@
+ static float gRedoFactorF = 0.0f;  // Loop Cut: Factor (-1..1)
+ static RedoMeshPanel* gRedoPanel = NULL;
+ 
++// "Delete Faces": thickness for what is left. The delete keeps its own undo step; the first
++// non-zero thickness adds a second, adjustable one.
++static SolidifyOptions gDelSolid;
++static std::vector<Vector3> gDelAnchors;
++static MeshGeoUndo* gDelStep = NULL;
++
++static void DeleteFacesOnChange() {
++    Mesh* m = gRedoMesh;
++    if (!m || InteractionMode != EditMode || (Object*)m != g_editMesh) return;
++    if (gDelStep) {
++        // something else is on top of the undo stack: leave the mesh alone
++        if (!UndoRestoreAdjustableMeshGeo(m, gDelStep)) return;
++        if (!(gDelSolid.thickness > 0.0f)) { UndoDiscardAdjustableMeshGeo(gDelStep); gDelStep = NULL; }
++    } else if (gDelSolid.thickness > 0.0f) {
++        gDelStep = UndoCaptureAdjustableMeshGeo(m);
++    }
++    if (gDelStep && !m->SolidifyEdit(gDelSolid, gDelAnchors)) {   // nothing to thicken: no empty undo step
++        UndoDiscardAdjustableMeshGeo(gDelStep); gDelStep = NULL;
++    }
++    W3dTouchedChanges();
++    g_redraw = true;
++}
++
+ // ============================================================================
+ //  EL PANEL NO PUEDE SOBREVIVIR A SU MALLA
+ //
+@@ -97,6 +124,25 @@
+       panelWidth(mode == TrianglesToQuads ? 280 : 200) {
+     gRedoMesh = m;
+ 
++    if (mode == DeleteFaces) {
++        group = new GroupPropertie(T("Delete Faces"));
++        group->valueWidth = 0.5f;
++        PropFloat* thickness = new PropFloat(T("Thickness"));
++        thickness->value = &gDelSolid.thickness; thickness->fineStep = 0.01f; thickness->thickStep = 0.1f;
++        thickness->dragStep = 0.005f; thickness->SetRange(0.0f, 1000.0f); thickness->centered = true;
++        thickness->onChange = DeleteFacesOnChange;
++        group->properties.push_back(thickness);
++        PropBool* even = new PropBool(T("Even Thickness"));
++        even->value = &gDelSolid.even; even->onChange = DeleteFacesOnChange;
++        group->properties.push_back(even);
++        group->selectIndex = 0;
++        group->arrow = true;
++        vpCreator = Viewport3DActive; g_redoVpCreator = vpCreator;
++        ResizeGroup();
++        Relocate();
++        return;
++    }
++
+     if (mode == TrianglesToQuads) {
+         TrianglesToQuadsOptions& o = LayoutTrianglesToQuadsOptions();
+         group = new GroupPropertie(T("Triangles to Quads"));
+@@ -593,6 +639,17 @@
+     PopUpActive = gRedoPanel;
+ }
+ 
++void OpenRedoDeleteFacesPanel(Mesh* m, const std::vector<Vector3>& deletedCorners){
++    if (!m || deletedCorners.empty() || m->faces3d.empty()) return;
++    RedoMeshPanelClose();
++    gDelSolid = SolidifyOptions();
++    gDelAnchors = deletedCorners;
++    gDelStep = NULL;
++    gRedoPanel = new RedoMeshPanel(m, RedoMeshPanel::DeleteFaces);
++    RedoCollapse(gRedoPanel);
++    PopUpActive = gRedoPanel;
++}
++
+ void OpenRedoMeshPanel(Mesh* m){
+     if (!m) return;
+     if (gRedoPanel){ delete gRedoPanel; gRedoPanel = NULL; } // reemplaza el anterior
+--- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.h
++++ b/main/ui/ViewPorts/PopUp/RedoMeshPanel.h
+@@ -1,6 +1,8 @@
+ #ifndef REDOMESHPANEL_H
+ #define REDOMESHPANEL_H
+ 
++#include <vector>
++#include "math/Vector3.h"
+ #include "PopUpBase.h"
+ #include "WhiskUI/Propieties/GroupPropertie.h"
+ #include "WhiskUI/Propieties/PropFloat.h"
+@@ -15,7 +17,7 @@
+ // cosa (click afuera).
+ class RedoMeshPanel : public PopUpBase {
+     public:
+-        enum { TrianglesToQuads = 6 };
++        enum { TrianglesToQuads = 6, DeleteFaces = 7 };
+         RedoMeshPanel(Mesh* m, int mode = 0); // 0 = primitiva (Add); 1 = Recalculate Normals
+         ~RedoMeshPanel();
+ 
+@@ -51,6 +53,8 @@
+ // abre/reemplaza el panel "Bevel" (Affect, Width Type, Width, Segments, Profile...)
+ void OpenRedoBevelPanel(Mesh* m);
+ void OpenRedoTrianglesToQuadsPanel(Mesh* m);
++// after deleting faces: "Delete Faces" with Thickness (starts at 0)
++void OpenRedoDeleteFacesPanel(Mesh* m, const std::vector<Vector3>& deletedCorners);
+ 
+ // el panel (o su malla) sigue vivo? Lo usa el test 'uipunteros': si borran la malla que edita,
+ // el panel tiene que cerrarse, porque sus campos apuntan a MIEMBROS de ella y los ESCRIBEN.
+--- a/main/ui/ViewPorts/Properties.h
++++ b/main/ui/ViewPorts/Properties.h
+@@ -672,6 +672,8 @@
+     PropBool* propDecSymmetry; PropBool* propDecTriangulate; PropBool* propDecInvert;
+     PropBool* propDecPlanar[6];
+     PropLabel* propDecFaces;
++    PropFloat* propSolidThickness; PropFloat* propSolidOffset; PropBool* propSolidEven; PropBool* propSolidRim;
++    PropFloat* propWeldDistance; PropFloat* propSmoothFactor; PropFloat* propSmoothRepeat;
+     PropFloat* propWireThickness; PropFloat* propWireOffset;
+     PropBool* propWireBoundary; PropBool* propWireReplace; PropBool* propWireEven; PropBool* propWireRelative;
+     PropButton* propDisplaceTexture; PropButton* propDisplaceCoords; PropButton* propDisplaceDirection;
+--- a/main/ui/ViewPorts/PropsMeshModifiers.cpp
++++ b/main/ui/ViewPorts/PropsMeshModifiers.cpp
+@@ -73,6 +73,10 @@
+         MenuAddModifier->Add(T("Decimate"),            ModifierType::Decimate);
+         MenuAddModifier->Add(T("Wireframe"),           ModifierType::Wireframe);
+         MenuAddModifier->Add(T("Displace"),            ModifierType::Displace);
++        MenuAddModifier->Add(T("Solidify"),            ModifierType::Solidify);
++        MenuAddModifier->Add(T("Weld"),                ModifierType::Weld);
++        MenuAddModifier->Add(T("Triangulate"),         ModifierType::Triangulate);
++        MenuAddModifier->Add(T("Smooth"),              ModifierType::Smooth);
+         MenuAddModifier->Add(T("Boolean"),             ModifierType::Boolean);
+         MenuAddModifier->Add(T("Culling"),             ModifierType::CullingTri); // PVS por triangulo (estilo PS1)
+         MenuAddModifier->Add(T("Scatter"),             ModifierType::Scatter);    // copias de otros objetos sobre la malla
+@@ -954,6 +958,31 @@
+     propWireThickness->onChange = propWireOffset->onChange = ActionWireframeChanged;
+     propWireBoundary->onChange = propWireReplace->onChange = propWireEven->onChange =
+         propWireRelative->onChange = ActionWireframeChanged;
++    // Solidify / Weld / Smooth
++    propSolidThickness = new PropFloat(T("Thickness"));
++    propSolidThickness->SetRange(0.0f, 1000.0f);
++    propSolidThickness->fineStep = 0.01f; propSolidThickness->dragStep = 0.005f;
++    propSolidOffset = new PropFloat(T("Offset"));
++    propSolidOffset->SetRange(-1.0f, 1.0f);
++    propSolidEven = new PropBool(T("Even Thickness"));
++    propSolidRim = new PropBool(T("Fill Rim"));
++    propWeldDistance = new PropFloat(T("Distance"));
++    propWeldDistance->SetRange(0.0f, 1000.0f);
++    propWeldDistance->fineStep = 0.001f; propWeldDistance->dragStep = 0.001f;
++    propSmoothFactor = new PropFloat(T("Factor"));
++    propSmoothFactor->SetRange(-1.0f, 1.0f);
++    propSmoothFactor->fineStep = 0.05f; propSmoothFactor->dragStep = 0.005f;
++    propSmoothRepeat = new PropFloat(T("Iterations"));
++    propSmoothRepeat->SetRange(0.0f, 100.0f);
++    propSmoothRepeat->integer = true;
++    propSmoothRepeat->fineStep = 1.0f; propSmoothRepeat->dragStep = 0.05f;
++    propSolidThickness->onChange = propSolidOffset->onChange = propWeldDistance->onChange =
++        propSmoothFactor->onChange = propSmoothRepeat->onChange = ActionWireframeChanged;
++    propSolidEven->onChange = propSolidRim->onChange = ActionWireframeChanged;
++    PropertieBase* simpleFields[] = { propSolidThickness, propSolidOffset, propSolidEven, propSolidRim,
++        propWeldDistance, propSmoothFactor, propSmoothRepeat };
++    for (size_t i = 0; i < sizeof(simpleFields)/sizeof(simpleFields[0]); ++i)
++        propModifierProps->properties.push_back(simpleFields[i]);
+     PropertieBase* wireFields[] = { propWireThickness, propWireOffset, propWireBoundary,
+         propWireReplace, propWireEven, propWireRelative };
+     for (size_t i = 0; i < sizeof(wireFields)/sizeof(wireFields[0]); ++i)
+@@ -1155,7 +1184,7 @@
+         const bool isDecimate = mod && mod->type == ModifierType::Decimate;
+         WireframeOptions* wire = mod && mod->type == ModifierType::Wireframe ? &mod->wireframe : NULL;
+         DisplaceOptions* displacement = mod && mod->type == ModifierType::Displace ? &mod->displace : NULL;
+-        if (propModEmpty) propModEmpty->hidden = (isMirror || isSub || isScrew || isPvs || isBool || isArray || isScat || isDecimate || wire || displacement || (mod && mod->type==ModifierType::Armature));
++        if (propModEmpty) propModEmpty->hidden = (isMirror || isSub || isScrew || isPvs || isBool || isArray || isScat || isDecimate || wire || displacement || (mod && mod->type >= ModifierType::Solidify && mod->type != ModifierType::Triangulate) || (mod && mod->type==ModifierType::Armature));
+         propDisplaceTexture->hidden = propDisplaceCoords->hidden = propDisplaceDirection->hidden =
+             propDisplaceGroup->hidden = !displacement;
+         propDisplaceStrength->value = displacement ? &displacement->strength : NULL;
+@@ -1168,6 +1197,15 @@
+             propDisplaceDirection->button->text = DisplaceDirectionName(displacement->direction);
+             propDisplaceGroup->button->text = displacement->group.empty() ? std::string(T("None")) : displacement->group;
+         }
++        SolidifyOptions* solid = mod && mod->type == ModifierType::Solidify ? &mod->solidify : NULL;
++        SmoothOptions* smoothing = mod && mod->type == ModifierType::Smooth ? &mod->smooth : NULL;
++        propSolidThickness->value = solid ? &solid->thickness : NULL;
++        propSolidOffset->value = solid ? &solid->offset : NULL;
++        propSolidEven->value = solid ? &solid->even : NULL;
++        propSolidRim->value = solid ? &solid->rim : NULL;
++        propWeldDistance->value = mod && mod->type == ModifierType::Weld ? &mod->weld.distance : NULL;
++        propSmoothFactor->value = smoothing ? &smoothing->factor : NULL;
++        propSmoothRepeat->value = smoothing ? &smoothing->iterations : NULL;
+         propWireThickness->value = wire ? &wire->thickness : NULL;
+         propWireOffset->value = wire ? &wire->offset : NULL;
+         propWireBoundary->value = wire ? &wire->boundary : NULL;
+--- a/platform/symbian/group/Whisk3D.mmp
++++ b/platform/symbian/group/Whisk3D.mmp
+@@ -197,6 +197,7 @@
+ SOURCE          ScatterMod.cpp // modificador Scatter: copias de otros objetos sobre la malla (C++03)
+ SOURCE          Decimate.cpp
+ SOURCE          Wireframe.cpp
++SOURCE          SimpleModifiers.cpp
+ SOURCEPATH      ..\..\..\main\edit
+ SOURCE          RoutineEditor.cpp // validacion de las rutinas antes de dibujarlas (solo el editor)
+ 
+--- a/res/languages/es.txt
++++ b/res/languages/es.txt
+@@ -165,7 +165,9 @@
+ End Speed	Velocidad final
+ FXAA Fast	FXAA rápido
+ FXAA Quality	FXAA calidad
++Fill Rim	Rellenar borde
+ Lock axes	Bloquear ejes
++Solidify	Solidificar
+ Start Speed	Velocidad inicial
+ Temporal (TAA)	Temporal (TAA)
+ Viewport antialiasing	Antialiasing 3D
+@@ -2339,6 +2341,7 @@
+ Weight	Peso
+ Weights	Pesos
+ Weight Paint	Pintura de Pesos
++Weld	Soldar
+ Whole word	Palabra completa
+ Width	Ancho
+ Width Type	Tipo de ancho
+--- /dev/null
++++ b/tools/tests/simple_modifiers_test.cpp
+@@ -0,0 +1,142 @@
++// Standalone tests for edit/SimpleModifiers. No SDL or OpenGL needed. From the repo root:
++//   g++ -std=c++03 -Ilibs/Whisk3DCore tools/tests/simple_modifiers_test.cpp
++//       libs/Whisk3DCore/edit/SimpleModifiers.cpp libs/Whisk3DCore/math/Vector3.cpp -o /tmp/smt && /tmp/smt
++#include "edit/SimpleModifiers.h"
++#include <map>
++#include <math.h>
++#include <stdio.h>
++
++static int failures = 0;
++#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
++
++static void Face(PolyMesh& m, const std::vector<int>& r) {
++    m.F.push_back(r); m.Fmat.push_back(0); m.Fsmooth.push_back(0); m.Fsrc.push_back(-1);
++    m.Fuv.push_back(std::vector<float>(r.size()*2, 0.5f));
++    m.Fcol.push_back(std::vector<unsigned char>(r.size()*4, 200));
++}
++// cylinder along Y, radius 1, height 2, faces counter-clockwise from outside
++static PolyMesh Cylinder(int n, bool top) {
++    PolyMesh m;
++    for (int y = 0; y < 2; y++)
++        for (int i = 0; i < n; i++) {
++            const float a = 6.2831853f * i / n;
++            m.P.push_back(Vector3(cosf(a), y ? 1.0f : -1.0f, -sinf(a)));
++        }
++    for (int i = 0; i < n; i++) {
++        const int j = (i+1) % n;
++        std::vector<int> r; r.push_back(i); r.push_back(j); r.push_back(n+j); r.push_back(n+i);
++        Face(m, r);
++    }
++    std::vector<int> bottom, lid;
++    for (int i = 0; i < n; i++) { bottom.push_back(n-1-i); lid.push_back(n+i); }
++    Face(m, bottom);
++    if (top) Face(m, lid);
++    return m;
++}
++// closed and consistently oriented: each directed edge once, and its opposite once
++static bool Watertight(const PolyMesh& m) {
++    std::map<std::pair<int,int>, int> e;
++    for (size_t f = 0; f < m.F.size(); f++)
++        for (size_t i = 0; i < m.F[f].size(); i++)
++            e[std::make_pair(m.F[f][i], m.F[f][(i+1) % m.F[f].size()])]++;
++    for (std::map<std::pair<int,int>, int>::iterator it = e.begin(); it != e.end(); ++it)
++        if (it->second != 1 || e.count(std::make_pair(it->first.second, it->first.first)) != 1) return false;
++    return true;
++}
++static float Volume(const PolyMesh& m) {
++    float v = 0;
++    for (size_t f = 0; f < m.F.size(); f++)
++        for (size_t i = 1; i + 1 < m.F[f].size(); i++) {
++            const Vector3& a = m.P[m.F[f][0]];
++            const Vector3 c = Vector3::Cross(m.P[m.F[f][i]], m.P[m.F[f][i+1]]);
++            v += (a.x*c.x + a.y*c.y + a.z*c.z) / 6.0f;
++        }
++    return v;
++}
++static bool Aligned(const PolyMesh& m) {
++    if (m.Fmat.size() != m.F.size() || m.Fuv.size() != m.F.size() || m.Fcol.size() != m.F.size() ||
++        m.Fsmooth.size() != m.F.size()) return false;
++    for (size_t f = 0; f < m.F.size(); f++)
++        if (m.Fuv[f].size() != m.F[f].size()*2 || m.Fcol[f].size() != m.F[f].size()*4) return false;
++    return true;
++}
++
++int main() {
++    const int n = 32;
++    { // thickness 0 changes nothing
++        PolyMesh m = Cylinder(n, false); SolidifyOptions o;
++        SolidifyPoly(m, o);
++        CHECK(m.P.size() == 2u*n && m.F.size() == n + 1u);
++    }
++    { // open cylinder -> closed cup with a positive wall volume
++        PolyMesh m = Cylinder(n, false); SolidifyOptions o; o.thickness = 0.1f;
++        CHECK(!Watertight(m));
++        SolidifyPoly(m, o);
++        CHECK(Watertight(m) && Aligned(m));
++        CHECK(m.P.size() == 4u*n);
++        CHECK(m.F.size() == 2u*(n+1) + n);
++        CHECK(Volume(m) > 0.5f && Volume(m) < 2.0f);
++        float floorY = 9; // inner bottom is 0.1 above the outer bottom
++        for (size_t i = 2*n; i < m.P.size(); i++) if (m.P[i].y < floorY) floorY = m.P[i].y;
++        CHECK(fabsf(floorY + 0.9f) < 0.01f);
++        CHECK(fabsf(m.P[0].x - 1.0f) < 1e-5f);   // offset -1 keeps the outer surface
++    }
++    { // outwards offset and no rim
++        PolyMesh m = Cylinder(n, false); SolidifyOptions o; o.thickness = 0.1f; o.offset = 1; o.rim = false;
++        SolidifyPoly(m, o);
++        CHECK(m.F.size() == 2u*(n+1) && m.P[0].x > 1.05f);
++    }
++    { // a mask leaves other islands alone
++        PolyMesh m = Cylinder(n, false);
++        const int base = (int)m.P.size();
++        m.P.push_back(Vector3(5,0,0)); m.P.push_back(Vector3(6,0,0)); m.P.push_back(Vector3(5,1,0));
++        std::vector<int> r; r.push_back(base); r.push_back(base+1); r.push_back(base+2); Face(m, r);
++        std::vector<char> mask(m.F.size(), 1); mask.back() = 0;
++        SolidifyOptions o; o.thickness = 0.1f; SolidifyRecord rec;
++        SolidifyPoly(m, o, &mask, &rec);
++        CHECK(rec.pointSource.size() == 2u*n && rec.corners.size() == (n+1u) + n && m.P[base].x == 5);
++    }
++    { // weld: a split closed cylinder becomes watertight again
++        PolyMesh m = Cylinder(n, true);
++        m.P.push_back(m.P[0]); m.F[0][0] = (int)m.P.size() - 1;
++        CHECK(!Watertight(m));
++        WeldOptions o; WeldPoly(m, o);
++        CHECK(Watertight(m) && Aligned(m) && m.P.size() == 2u*n);
++    }
++    { // weld drops collapsed faces
++        PolyMesh m = Cylinder(8, true); WeldOptions o; o.distance = 2.01f;
++        WeldPoly(m, o);
++        CHECK(Aligned(m));
++        for (size_t f = 0; f < m.F.size(); f++) CHECK(m.F[f].size() >= 3);
++    }
++    { // triangulate keeps the volume and the closed surface
++        PolyMesh m = Cylinder(n, true); const float v = Volume(m);
++        TriangulatePoly(m);
++        CHECK(Watertight(m) && Aligned(m) && m.F.size() == 2u*n + 2u*(n-2));
++        CHECK(fabsf(Volume(m) - v) < 0.01f);
++    }
++    { // triangulate a concave (L shaped) face: same area, no flipped triangle
++        PolyMesh m;
++        const float xy[6][2] = { {0,0},{2,0},{2,1},{1,1},{1,2},{0,2} };
++        std::vector<int> r;
++        for (int i = 0; i < 6; i++) { m.P.push_back(Vector3(xy[(i+2)%6][0], xy[(i+2)%6][1], 0)); r.push_back(i); }
++        Face(m, r); TriangulatePoly(m);
++        float area = 0;
++        for (size_t f = 0; f < m.F.size(); f++) {
++            const Vector3 c = Vector3::Cross(m.P[m.F[f][1]] - m.P[m.F[f][0]], m.P[m.F[f][2]] - m.P[m.F[f][0]]);
++            CHECK(c.z > 0); area += c.z * 0.5f;
++        }
++        CHECK(m.F.size() == 4 && fabsf(area - 3.0f) < 1e-5f);
++    }
++    { // smooth shrinks; 0 iterations does nothing
++        PolyMesh m = Cylinder(n, true);
++        m.E.clear();
++        for (size_t f = 0; f < m.F.size(); f++)
++            for (size_t i = 0; i < m.F[f].size(); i++) m.E.push_back(std::make_pair(m.F[f][i], m.F[f][(i+1)%m.F[f].size()]));
++        const float v = Volume(m);
++        SmoothOptions o; o.iterations = 0; SmoothPoly(m, o); CHECK(Volume(m) == v);
++        o.iterations = 3; SmoothPoly(m, o); CHECK(Volume(m) < v && Volume(m) > 0);
++    }
++    printf(failures ? "%d FAILED\n" : "all tests passed\n", failures);
++    return failures ? 1 : 0;
++}

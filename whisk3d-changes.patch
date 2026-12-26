@@ -1,7 +1,7 @@
 --- /dev/null
 +++ b/docs/HANDOFF.md
-@@ -0,0 +1,86 @@
-+# Handoff: modifiers and "Delete Faces" thickness
+@@ -0,0 +1,122 @@
++# Handoff: modifiers, Delete Faces thickness, Python scripts, torus, selectable
 +
 +## How the app works
 +
@@ -85,8 +85,44 @@
 +
 +## Next ideas
 +
-+Bevel modifier (the edit-mode Bevel exists), Cast, Simple Deform, merging the two undo steps,
++Cast, Simple Deform, merging the two undo steps,
 +keyframes for the new settings.
++
++## Second update
++
++### Python (bpy) scripts
++- Use: Add > Imports > Python (bpy), or open a `.py` / `.bpy` in the IDE viewport and press **Run**.
++- It is NOT Blender. `res/python/bpy.py` imitates the part of the API that builds models. The script
++  runs, `w3d_run.py` writes OBJ + MTL (Z-up converted to Y-up, transforms baked), the app imports it.
++- Supported: `from_pydata`, `data.meshes/objects/materials/collections`, `ops.mesh.primitive_*_add`
++  (cube, plane, circle, cone, cylinder, uv_sphere, ico_sphere, torus), object location / rotation /
++  scale / parent, select, delete, shade smooth, material base color, `mathutils`, minimal `bmesh`
++  (new, verts/edges/faces.new, from_mesh, to_mesh).
++- Not supported: modifiers (ignored with a warning), animation, textures, UVs, node materials,
++  other operators and bmesh.ops (the error names what is missing). Imported UVs are empty.
++- To add an API call: edit `bpy.py`, add a case to `tools/tests/bpy_test.py`.
++- Android: CPython 3.11 through Chaquopy (`app/build.gradle`), called from
++  `Whisk3DActivity.runPython` by `main/io/W3dPython.cpp`. **minSdk is now 24** (Android 7).
++  Desktop needs `python3` installed. Web, Symbian and consoles report "not available".
++- Scripts have the app's file access; the file menu asks before running. Limit: 60 s.
++- The full log goes to stdout; the app shows its first line. The IDE still colors Python as Lua.
++
++### Other additions
++- **Selectable**: `Object::selectable`, a column left of the eye in the outliner (cursor = yes,
++  lock = no). Affects viewport click, box, circle and Select All. Outliner clicks still select.
++  Saved as `"selectable": false`. Undoable.
++- **Copy to Selected**: button at the bottom of the modifier card. Appends a copy of the active
++  modifier to every other selected mesh; pressing twice adds two. One undo step.
++- **Bevel modifier**: Width (0), Segments (1), Angle (30). Limit: a sharp edge whose end has no other
++  sharp edge, or touches an open border, is not beveled. Large widths are clamped per edge.
++- **Torus**: `MeshType::torus`, Add > Mesh > Torus, last-operation card with both radii and segment
++  counts (max 200 x 64) and Shade Smooth.
++
++### Tested / not tested (second update)
++- Passed: `tools/tests/bpy_test.py` (real Python 3.12), geometry tests with Bevel (also with
++  AddressSanitizer), the torus generator code in a stand-in harness, syntax check with stub headers
++  (only message: a stub artifact in `W3dPython.cpp`).
++- Not done: compile, link, APK build, Chaquopy on a device, any UI on screen, save / reload.
 --- a/libs/Whisk3DCore/edit/MeshEdit.cpp
 +++ b/libs/Whisk3DCore/edit/MeshEdit.cpp
 @@ -161,7 +161,7 @@
@@ -113,23 +149,26 @@
  
      // ---- 2) aristas cubiertas por una cara VIVA (no se vuelven sueltas) ----
      std::set<std::pair<int,int> > live;
-@@ -4832,6 +4840,10 @@
+@@ -4832,6 +4840,11 @@
      if (md->type == ModifierType::CullingTri) return false; // PVS: override de INDICES en el render, no gen (W3dPVSSync)
      if (md->type == ModifierType::Curve && (!md->target || md->target->getType() != ObjectType::curve)) return false;
      if (md->type == ModifierType::Displace && (W3dDisplaceTexturePath(*md).empty() || md->displace.strength == 0.0f)) return false;
 +    // at their neutral value these change nothing (the mesh keeps its normals and layers)
 +    if (md->type == ModifierType::Solidify && !(md->solidify.thickness > 0.0f)) return false;
 +    if (md->type == ModifierType::Weld && !(md->weld.distance > 0.0f)) return false;
++    if (md->type == ModifierType::Bevel && !(md->bevel.width > 0.0f)) return false;
 +    if (md->type == ModifierType::Smooth && (md->smooth.factor == 0.0f || md->smooth.iterations < 0.5f)) return false;
      if (!md->showViewport) return false;                    // OFF -> NUNCA se calcula
      if (inEdit && !md->showEdit) return false;              // OFF -> se saltea SOLO en Edit Mode
      return true;
-@@ -4917,6 +4929,14 @@
+@@ -4917,6 +4930,16 @@
              // (SubdivideLevel), asi que una malla plana sigue facetada y una suave sigue suave.
          } else if (mod->type == ModifierType::Displace) {
              DisplacePoly(W, *mod);
 +        } else if (mod->type == ModifierType::Solidify) {
 +            SolidifyPoly(W, mod->solidify);
++        } else if (mod->type == ModifierType::Bevel) {
++            BevelPoly(W, mod->bevel);
 +        } else if (mod->type == ModifierType::Weld) {
 +            WeldPoly(W, mod->weld);
 +        } else if (mod->type == ModifierType::Triangulate) {
@@ -139,7 +178,7 @@
          } else if (mod->type == ModifierType::Wireframe) {
              W.weights.clear();
              WireframePoly(W, mod->wireframe);
-@@ -7986,6 +8006,166 @@
+@@ -7986,6 +8009,166 @@
      e->Recolor();
  }
  
@@ -321,21 +360,22 @@
      // AL FINAL a proposito (los ids viejos no se mueven): CullingTri = culling de la malla
      // POR TRIANGULO, sector a sector, con datos PRECALCULADOS (PVS estilo PS1). Ver abajo.
 -    enum Enum { Screw = 0, Mirror, Array, SubdivisionSurface, Boolean, Armature, CullingTri, Scatter, Decimate, Wireframe, Displace, Curve };
-+    enum Enum { Screw = 0, Mirror, Array, SubdivisionSurface, Boolean, Armature, CullingTri, Scatter, Decimate, Wireframe, Displace, Curve, Solidify, Weld, Triangulate, Smooth };
++    enum Enum { Screw = 0, Mirror, Array, SubdivisionSurface, Boolean, Armature, CullingTri, Scatter, Decimate, Wireframe, Displace, Curve, Solidify, Weld, Triangulate, Smooth, Bevel };
  };
  
  struct CurveDeformOptions {
-@@ -148,6 +149,9 @@
+@@ -148,6 +149,10 @@
          int decimateFaces; // conteo evaluado, solo para la interfaz
          WireframeOptions wireframe;
          DisplaceOptions displace;
 +        SolidifyOptions solidify;
 +        WeldOptions weld;
 +        SmoothOptions smooth;
++        BevelModOptions bevel;
          DisplaceImage displaceImage;
  
          // --- SCREW --- barre el perfil (aristas) alrededor de un eje. steps como float (PropFloat entero).
-@@ -320,6 +324,10 @@
+@@ -320,6 +325,11 @@
          case ModifierType::Wireframe:          return "Wireframe";
          case ModifierType::Curve:             return "Curve";
          case ModifierType::Displace:           return "Displace";
@@ -343,12 +383,13 @@
 +        case ModifierType::Weld:               return "Weld";
 +        case ModifierType::Triangulate:        return "Triangulate";
 +        case ModifierType::Smooth:             return "Smooth";
++        case ModifierType::Bevel:              return "Bevel";
      }
      return "Modifier";
  }
 --- /dev/null
 +++ b/libs/Whisk3DCore/edit/SimpleModifiers.cpp
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,486 @@
 +#include "edit/SimpleModifiers.h"
 +#include <map>
 +#include <set>
@@ -516,6 +557,217 @@
 +    RebuildEdges(m);
 +}
 +
++namespace {
++struct BevelEdge {
++    int face[2], corner[2];   // [0] holds a->b (a<b), [1] holds b->a
++    int uses; bool wrong, on;
++    BevelEdge() : uses(0), wrong(false), on(false) { face[0] = face[1] = corner[0] = corner[1] = 0; }
++};
++typedef std::map<std::pair<int,int>, BevelEdge> BevelEdges;
++
++// rounded profile from a to b around the corner v (t: 0..1)
++Vector3 Round(const Vector3& a, const Vector3& b, const Vector3& v, float t) {
++    const Vector3 c = a + b - v;
++    return c + (a - c) * cosf(t * 1.5707963f) + (b - c) * sinf(t * 1.5707963f);
++}
++float Len(const Vector3& v) { return sqrtf(Dot3(v, v)); }
++}
++
++// Chamfers sharp edges. A vertex is split into one point per sector between its sharp edges.
++// Limit: a sharp edge is left alone when one of its ends has no other sharp edge (a chain that
++// just stops) or lies on an open / non manifold border.
++void BevelPoly(PolyMesh& m, const BevelModOptions& o) {
++    int segments = (int)(o.segments + 0.5f);
++    if (segments < 1) segments = 1;
++    if (segments > 12) segments = 12;
++    if (!(o.width > 0.0f) || m.F.empty()) return;
++    Fit(m);
++    const size_t np = m.P.size(), nf = m.F.size();
++
++    BevelEdges edges;
++    std::vector<Vector3> fn(nf, Vector3(0, 0, 0));
++    for (size_t f = 0; f < nf; f++) {
++        const std::vector<int>& r = m.F[f];
++        fn[f] = Normal(m, r);
++        for (size_t c = 0; c < r.size(); c++) {
++            const int a = r[c], b = r[(c+1) % r.size()];
++            if (a == b) continue;
++            BevelEdge& e = edges[Key(a, b)];
++            const int side = a < b ? 0 : 1;
++            if (e.uses & (1 << side)) e.wrong = true;
++            e.uses |= 1 << side; e.face[side] = (int)f; e.corner[side] = (int)c;
++        }
++    }
++    std::vector<char> border(np, 0);
++    const float limit = cosf(o.angle * 0.01745329252f);
++    for (BevelEdges::iterator it = edges.begin(); it != edges.end(); ++it) {
++        BevelEdge& e = it->second;
++        if (e.uses != 3 || e.wrong) { border[it->first.first] = border[it->first.second] = 1; continue; }
++        e.on = Dot3(fn[e.face[0]], fn[e.face[1]]) < limit;
++    }
++    // drop edges that end nowhere
++    for (bool again = true; again; ) {
++        std::vector<int> degree(np, 0);
++        for (BevelEdges::iterator it = edges.begin(); it != edges.end(); ++it)
++            if (it->second.on) { degree[it->first.first]++; degree[it->first.second]++; }
++        again = false;
++        for (BevelEdges::iterator it = edges.begin(); it != edges.end(); ++it) {
++            if (!it->second.on) continue;
++            const int a = it->first.first, b = it->first.second;
++            if (degree[a] < 2 || degree[b] < 2 || border[a] || border[b]) { it->second.on = false; again = true; }
++        }
++    }
++
++    std::vector<std::vector<std::pair<int,int> > > around(np);   // vertex -> (face, corner)
++    for (size_t f = 0; f < nf; f++)
++        for (size_t c = 0; c < m.F[f].size(); c++) around[m.F[f][c]].push_back(std::make_pair((int)f, (int)c));
++
++    std::vector<std::vector<int> > corner(nf);       // new point of every corner
++    for (size_t f = 0; f < nf; f++) corner[f] = m.F[f];
++    std::map<std::pair<int,int>, std::vector<int> > arcs;   // (vertex, other end) -> points, side 1 to side 0
++    std::vector<std::vector<int> > caps;
++    std::vector<std::pair<int,int> > capFrom;        // a corner that gives each cap its data
++    const std::vector<Vector3> P = m.P;              // (original positions)
++
++    for (size_t v = 0; v < np; v++) {
++        // the faces around v, counter-clockwise
++        const std::vector<std::pair<int,int> >& a = around[v];
++        std::vector<int> prev(a.size()), next(a.size()), order;
++        for (size_t i = 0; i < a.size(); i++) {
++            const std::vector<int>& r = m.F[a[i].first];
++            prev[i] = r[(a[i].second + r.size() - 1) % r.size()];
++            next[i] = r[(a[i].second + 1) % r.size()];
++        }
++        int sharp = 0;
++        for (size_t i = 0; i < a.size(); i++) {
++            BevelEdges::iterator e = edges.find(Key((int)v, prev[i]));
++            if (e != edges.end() && e->second.on) sharp++;
++        }
++        if (sharp < 2 || border[v]) continue;
++        std::vector<char> used(a.size(), 0);
++        for (size_t cur = 0; cur < a.size() && !used[cur]; ) {
++            used[cur] = 1; order.push_back((int)cur);
++            size_t n = 0;
++            while (n < a.size() && next[n] != prev[cur]) n++;
++            cur = n;
++        }
++        if (order.size() != a.size()) continue;   // (not a simple fan: two shells touching)
++
++        const int k = (int)order.size();
++        std::vector<int> ends;                    // positions whose outgoing edge is sharp
++        for (int i = 0; i < k; i++) if (edges[Key((int)v, prev[order[i]])].on) ends.push_back(i);
++        const int s = (int)ends.size();
++        std::vector<int> point(s);                // sector j lies between sharp edge j and j+1
++        for (int j = 0; j < s; j++) {
++            const int first = (ends[j] + 1) % k, last = ends[(j + 1) % s];
++            const int in = prev[order[ends[j]]], out = prev[order[last]];
++            const Vector3 ua = Norm3(P[in] - P[v]), ub = Norm3(P[out] - P[v]);
++            Vector3 q = P[v];
++            if (first == last) {                  // one face: meet both offset lines
++                const float sine = Len(Vector3::Cross(ua, ub));
++                const float la = Len(P[in] - P[v]), lb = Len(P[out] - P[v]);
++                float d = o.width / (sine > 0.2f ? sine : 0.2f);
++                const float most = 0.49f * (la < lb ? la : lb);
++                if (d > most) d = most;
++                q = q + (ua + ub) * d;
++            } else {                              // slide along an edge inside the sector
++                const int inside = prev[order[first]];
++                const Vector3 u = Norm3(P[inside] - P[v]);
++                const float sine = Len(Vector3::Cross(u, ua));
++                float d = o.width / (sine > 0.2f ? sine : 0.2f);
++                const float most = 0.49f * Len(P[inside] - P[v]);
++                if (d > most) d = most;
++                q = q + u * d;
++            }
++            point[j] = (int)m.P.size();
++            m.P.push_back(q);
++            for (int i = first; ; i = (i + 1) % k) {
++                corner[a[order[i]].first][a[order[i]].second] = point[j];
++                if (i == last) break;
++            }
++        }
++        std::vector<int> cap;
++        for (int j = 0; j < s; j++) {             // the profile across sharp edge j
++            const int other = prev[order[ends[j]]];
++            const int from = point[(j + s - 1) % s], to = point[j];
++            std::vector<int> arc;
++            if (s == 2 && j == 1) {               // both edges share one seam
++                const std::vector<int>& seam = arcs[std::make_pair((int)v, prev[order[ends[0]]])];
++                arc.assign(seam.rbegin(), seam.rend());
++            } else {
++                Vector3 esq = P[v];
++                if (s > 2) {
++                    const Vector3 u = Norm3(P[other] - P[v]);
++                    esq = P[v] + u * Dot3((m.P[from] + m.P[to]) * 0.5f - P[v], u);
++                }
++                arc.push_back(from);
++                for (int t = 1; t < segments; t++) {
++                    const Vector3 q = Round(m.P[from], m.P[to], esq, (float)t / segments);
++                    arc.push_back((int)m.P.size());
++                    m.P.push_back(q);
++                }
++                arc.push_back(to);
++            }
++            arcs[std::make_pair((int)v, other)] = arc;
++            if (s > 2) cap.insert(cap.end(), arc.begin(), arc.end() - 1);
++        }
++        if (s > 2) { caps.push_back(cap); capFrom.push_back(a[order[0]]); }
++    }
++    if (arcs.empty()) return;
++
++    PolyMesh out;
++    for (size_t f = 0; f < nf; f++) {
++        std::vector<std::pair<int,int> > from;
++        for (size_t c = 0; c < m.F[f].size(); c++) from.push_back(std::make_pair((int)f, (int)c));
++        CopyFace(out, m, corner[f], from, m.Fsmooth[f], m.Fsrc[f]);
++    }
++    const int smooth = segments > 1 ? 1 : 0;
++    for (BevelEdges::iterator it = edges.begin(); it != edges.end(); ++it) {
++        const BevelEdge& e = it->second;
++        if (!e.on) continue;
++        const int a = it->first.first, b = it->first.second;
++        const std::vector<int> atA = arcs[std::make_pair(a, b)], atB = arcs[std::make_pair(b, a)];
++        if ((int)atA.size() != segments + 1 || (int)atB.size() != segments + 1) continue;
++        const int f1 = e.face[0], f2 = e.face[1];
++        const int a1 = e.corner[0], b1 = (a1 + 1) % (int)m.F[f1].size();
++        const int b2 = e.corner[1], a2 = (b2 + 1) % (int)m.F[f2].size();
++        // atA runs f2 side -> f1 side, atB runs f1 side -> f2 side
++        for (int j = 0; j < segments; j++) {
++            std::vector<int> q;
++            q.push_back(atB[j]); q.push_back(atA[segments - j]); q.push_back(atA[segments - j - 1]); q.push_back(atB[j + 1]);
++            const bool n0 = j * 2 < segments, n1 = (j + 1) * 2 <= segments;
++            std::vector<std::pair<int,int> > from;
++            from.push_back(n0 ? std::make_pair(f1, b1) : std::make_pair(f2, b2));
++            from.push_back(n0 ? std::make_pair(f1, a1) : std::make_pair(f2, a2));
++            from.push_back(n1 ? std::make_pair(f1, a1) : std::make_pair(f2, a2));
++            from.push_back(n1 ? std::make_pair(f1, b1) : std::make_pair(f2, b2));
++            CopyFace(out, m, q, from, smooth, -1);
++        }
++    }
++    for (size_t i = 0; i < caps.size(); i++)
++        CopyFace(out, m, caps[i], std::vector<std::pair<int,int> >(caps[i].size(), capFrom[i]), smooth, -1);
++
++    // forget the points nothing uses any more (the split vertices)
++    std::vector<int> to(m.P.size(), -1);
++    std::vector<Vector3> points;
++    for (size_t f = 0; f < out.F.size(); f++)
++        for (size_t c = 0; c < out.F[f].size(); c++) {
++            int& v = out.F[f][c];
++            if (to[v] < 0) { to[v] = (int)points.size(); points.push_back(m.P[v]); }
++            v = to[v];
++        }
++    std::vector<std::pair<int,int> > loose;
++    for (size_t i = 0; i < m.E.size(); i++) {
++        const int a = m.E[i].first, b = m.E[i].second;
++        if (!edges.count(Key(a, b)) && to[a] >= 0 && to[b] >= 0) loose.push_back(std::make_pair(to[a], to[b]));
++    }
++    m.P.swap(points); m.E.swap(loose);
++    m.F.swap(out.F); m.Fmat.swap(out.Fmat); m.Fsmooth.swap(out.Fsmooth); m.Fsrc.swap(out.Fsrc);
++    m.Fuv.swap(out.Fuv); m.Fcol.swap(out.Fcol); m.Fcorner.clear();
++    m.weights.clear();
++    RebuildEdges(m);
++}
++
 +void WeldPoly(PolyMesh& m, const WeldOptions& o) {
 +    if (!(o.distance > 0.0f) || m.P.empty()) return;
 +    Fit(m);
@@ -626,7 +878,7 @@
 +}
 --- /dev/null
 +++ b/libs/Whisk3DCore/edit/SimpleModifiers.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,42 @@
 +#ifndef W3D_SIMPLEMODIFIERS_H
 +#define W3D_SIMPLEMODIFIERS_H
 +// Solidify, Weld, Triangulate and Smooth on a PolyMesh. Pure geometry (no Mesh, no UI),
@@ -641,6 +893,13 @@
 +    bool even;        // keep the wall width constant at sharp corners
 +    bool rim;         // close open borders with side faces
 +    SolidifyOptions() : thickness(0.0f), offset(-1.0f), even(true), rim(true) {}
++};
++// angle limited: every edge whose two faces meet at more than 'angle' degrees
++struct BevelModOptions {
++    float width;     // 0 = no change
++    float segments;  // 1 = flat chamfer, more = rounded
++    float angle;
++    BevelModOptions() : width(0.0f), segments(1.0f), angle(30.0f) {}
 +};
 +struct WeldOptions { float distance; WeldOptions() : distance(0.001f) {} };
 +struct SmoothOptions { float factor, iterations; SmoothOptions() : factor(0.5f), iterations(1.0f) {} };
@@ -657,13 +916,30 @@
 +// mask (optional, one per face): only those faces get thickness
 +void SolidifyPoly(PolyMesh& mesh, const SolidifyOptions& options,
 +                  const std::vector<char>* mask = 0, SolidifyRecord* record = 0);
++void BevelPoly(PolyMesh& mesh, const BevelModOptions& options);
 +void WeldPoly(PolyMesh& mesh, const WeldOptions& options);
 +void TriangulatePoly(PolyMesh& mesh);
 +void SmoothPoly(PolyMesh& mesh, const SmoothOptions& options);
 +#endif
 --- a/libs/Whisk3DCore/importers/import_w3d.cpp
 +++ b/libs/Whisk3DCore/importers/import_w3d.cpp
-@@ -2168,6 +2168,10 @@
+@@ -910,6 +910,7 @@
+     // el "ojito" del outliner: el formato de texto no lo escribia nunca, pero un .w3d
+     // a mano tiene que poder ocultar un objeto (mismo idioma que el JSON v4)
+     if(p.count("visible")) obj->visible = B("visible");
++    if(p.count("selectable")) obj->selectable = B("selectable");
+     if(p.count("static")) obj->isStatic = B("static"); // GridCull: false = dinamico (se re-evalua su celda por frame)
+     if(p.count("showRelationshipsLines")) obj->showRelationshipsLines = B("showRelationshipsLines");
+ 
+@@ -1893,6 +1894,7 @@
+ static void CommonJson(JVal* j, Object* o) {
+     o->name = JS(j, "name", o->name);
+     o->visible = JB(j, "visible", true);
++    o->selectable = JB(j, "selectable", true);
+     W3dReadStrip(o, JChild(j, "strip", 4));
+     o->isStatic = JB(j, "static", true); // GridCull: false = dinamico (se re-evalua su celda por frame)
+     o->projectsShadow = JB(j, "castsShadow", true);   // (las sombras en tiempo real)
+@@ -2168,6 +2170,11 @@
      if (t == "decimate") return ModifierType::Decimate;
      if (t == "wireframe") return ModifierType::Wireframe;
      if (t == "displace") return ModifierType::Displace;
@@ -671,10 +947,11 @@
 +    if (t == "weld")    return ModifierType::Weld;
 +    if (t == "triangulate") return ModifierType::Triangulate;
 +    if (t == "smooth")  return ModifierType::Smooth;
++    if (t == "bevel")   return ModifierType::Bevel;
      if (t == "boolean") return ModifierType::Boolean;
      if (t == "cullingtri") return ModifierType::CullingTri;
      if (t == "scatter") return ModifierType::Scatter;
-@@ -2240,6 +2244,17 @@
+@@ -2240,6 +2247,22 @@
              d.midlevel = (std::max)(0.0f, (std::min)(1.0f, JF(e, "midlevel", d.midlevel)));
              d.group = JS(e, "vertexGroup", "");
              d.invertGroup = JB(e, "invertGroup", d.invertGroup);
@@ -684,6 +961,11 @@
 +            o.offset = (std::max)(-1.0f, (std::min)(1.0f, JF(e, "offset", o.offset)));
 +            o.even = JB(e, "even", o.even);
 +            o.rim = JB(e, "rim", o.rim);
++        } else if (type == ModifierType::Bevel) {
++            BevelModOptions& o = md->bevel;
++            o.width = (std::max)(0.0f, JF(e, "width", o.width));
++            o.segments = (std::max)(1.0f, (std::min)(12.0f, JF(e, "segments", o.segments)));
++            o.angle = (std::max)(0.0f, (std::min)(180.0f, JF(e, "angle", o.angle)));
 +        } else if (type == ModifierType::Weld) {
 +            md->weld.distance = (std::max)(0.0f, JF(e, "distance", md->weld.distance));
 +        } else if (type == ModifierType::Smooth) {
@@ -694,6 +976,15 @@
              w.thickness = (std::max)(0.0f, JF(e, "thickness", w.thickness));
 --- a/libs/Whisk3DCore/objects/Mesh.h
 +++ b/libs/Whisk3DCore/objects/Mesh.h
+@@ -56,7 +56,7 @@
+ // ===================================================
+ // enum class portable (idiom struct+Enum, como ObjectType)
+ struct MeshType {
+-    enum Enum { cube, UVsphere, IcoSphere, plane, vertex, circle, cone, cylinder };
++    enum Enum { cube, UVsphere, IcoSphere, plane, vertex, circle, cone, cylinder, torus };
+     Enum v;
+     MeshType(Enum e) : v(e) {}
+     operator Enum() const { return v; }
 @@ -1268,7 +1268,9 @@
          // Reconstruye la malla de render (preserva UV/normales) e invalida el edit.
          // noRests = true: lo que SOLO usaban las caras borradas (sus aristas y sus vertices) se va con ellas, no queda
@@ -705,6 +996,123 @@
  
          bool DeleteEdgeLoopEdit(); // Delete > Edge Loops: disuelve el loop seleccionado (inverso del loop cut)
          bool DissolveVerticesEdit();
+--- a/libs/Whisk3DCore/objects/Objects.cpp
++++ b/libs/Whisk3DCore/objects/Objects.cpp
+@@ -382,6 +382,7 @@
+     : Parent(parent), generatedBySerial(0),
+       visible(true),
+       renderable(true),
++      selectable(true),
+       listingRail(255),
+       isStatic(true),   // por defecto NO se mueve en runtime (convencion RenderWare); el juego marca dinamicos a Crash/enemigos
+       projectsShadow(true), receivesShadow(true),   // (las sombras en tiempo real:, las dos prendidas)
+@@ -1038,7 +1039,7 @@
+     //si hay algo seleccionado retorna true para deseleccionar todo
+     if (select) return true;
+ 
+-    if (IncludeCollections || (getType() != ObjectType::collection && getType() != ObjectType::baseObject)){
++    if (selectable && (IncludeCollections || (getType() != ObjectType::collection && getType() != ObjectType::baseObject))){
+         select = true;
+         ObjSelects.push_back(this);
+         if (!ActiveObj) ActiveObj = this;
+@@ -1053,7 +1054,7 @@
+ 
+ void Object::InvertCompleteSelection(bool IncludeCollections){
+     // flip al mismo conjunto de objetos elegibles que SelectComplete
+-    if (IncludeCollections || (getType() != ObjectType::collection && getType() != ObjectType::baseObject)){
++    if (selectable && (IncludeCollections || (getType() != ObjectType::collection && getType() != ObjectType::baseObject))){
+         select = !select;
+         if (select){
+             ObjSelects.push_back(this);
+--- a/libs/Whisk3DCore/objects/Objects.h
++++ b/libs/Whisk3DCore/objects/Objects.h
+@@ -171,6 +171,7 @@
+         // se VE en el viewport pero puede NO salir en el render final (la foto/
+         // los pases): la marca clasica de "renderizable" de los editores 3D
+         bool renderable;
++        bool selectable;   // false = clicks, box / circle select and Select All in the viewport skip it
+         // la LISTA DEL RIEL de su Culling padre (metodo riel): 1 = el nodo actual lo ve, 0 = no lo ve, 255 = no se sabe
+         // (sin padre de riel o sin dato). La pone Culling::RailApplyNode al cambiar de nodo; la lee la rutina
+         // ("Skip if not listed") cuando el hijo lo dibuja ella y no el Culling
+--- a/libs/Whisk3DCore/objects/Primitives.cpp
++++ b/libs/Whisk3DCore/objects/Primitives.cpp
+@@ -97,7 +97,8 @@
+     Mesh* mesh = new Mesh(parent, cursor3D.pos);
+     if (type == MeshType::plane || type == MeshType::cube ||
+         type == MeshType::circle || type == MeshType::UVsphere ||
+-        type == MeshType::cone || type == MeshType::cylinder){
++        type == MeshType::cone || type == MeshType::cylinder ||
++        type == MeshType::torus){
+         mesh->meshType = (int)type;
+         if (type == MeshType::UVsphere){
+             mesh->meshSize = 1.0f;   // radio
+@@ -109,6 +110,12 @@
+             mesh->meshSize2 = 0.0f;  // radio2 (punta) -> puntiagudo
+             mesh->meshDepth = 2.0f;  // altura
+             mesh->meshVerts = 8;     // vertices
++        } else if (type == MeshType::torus){
++            mesh->meshSize = 1.0f;    // major radius
++            mesh->meshSize2 = 0.25f;  // minor radius
++            mesh->meshVerts = 32;     // major segments
++            mesh->meshVerts2 = 12;    // minor segments
++            mesh->meshSmooth = true;
+         } else if (type == MeshType::cylinder){
+             mesh->meshSize = 1.0f;   // radio (unico)
+             mesh->meshDepth = 2.0f;  // altura
+@@ -125,7 +132,8 @@
+                        : (type == MeshType::plane)    ? T("Plane")
+                        : (type == MeshType::UVsphere) ? T("UVSphere")
+                        : (type == MeshType::cone)     ? T("Cone")
+-                       : (type == MeshType::cylinder) ? T("Cylinder") : T("Circle"));
++                       : (type == MeshType::cylinder) ? T("Cylinder")
++                       : (type == MeshType::torus) ? T("Torus") : T("Circle"));
+     } else if (type == MeshType::vertex) {
+         // 1 VERT SUELTO en el origen local (la malla ya se ubica en el cursor 3D). looseVerts lo preserva en el
+         // rebuild (sino, al no estar en ninguna cara/arista, GenerateRender lo descartaria). Se ve en Edit Mode.
+@@ -449,6 +457,43 @@
+         vertexSize = (int)(vp.size()/3);
+         vertex = new GLfloat[vp.size()]; for (size_t i=0;i<vp.size();i++) vertex[i]=vp[i];
+         normals = new GLbyte[vn.size()]; for (size_t i=0;i<vn.size();i++) normals[i]=vn[i];
++        uv = new GLfloat[vu.size()]; for (size_t i=0;i<vu.size();i++) uv[i]=vu[i];
++        vertexColor = new GLubyte[vertexSize*4]; for (int i=0;i<vertexSize*4;i++) vertexColor[i]=255;
++        facesSize = (int)tris.size();
++        faces = new MeshIndex[facesSize>0?facesSize:1]; for (int i=0;i<facesSize;i++) faces[i]=tris[i];
++    }
++    else if (type == (int)MeshType::torus){
++        // ring in the XZ plane (Y up). meshSize / meshSize2 = major / minor radius. Capped so that flat
++        // shading (4 vertices per face) stays inside the 16 bit indices.
++        const int major = meshVerts < 3 ? 3 : (meshVerts > 200 ? 200 : meshVerts);
++        const int minor = meshVerts2 < 3 ? 3 : (meshVerts2 > 64 ? 64 : meshVerts2);
++        std::vector<GLfloat> vp, vu; std::vector<GLbyte> vn; std::vector<GLushort> tris;
++        std::vector<int> grid;
++        for (int i = 0; i < (meshSmooth ? major + 1 : 0); i++)
++            for (int j = 0; j <= minor; j++) {
++                const float a = 2.0f*(float)M_PI*(i % major)/major, b = 2.0f*(float)M_PI*(j % minor)/minor;
++                const float d = meshSize + meshSize2*cosf(b);
++                grid.push_back(PushV(vp,vn,vu, d*cosf(a), meshSize2*sinf(b), -d*sinf(a),
++                                     cosf(b)*cosf(a), sinf(b), -cosf(b)*sinf(a), (float)i/major, (float)j/minor));
++            }
++        static const int corner[4][2] = { {0,0}, {1,0}, {1,1}, {0,1} };
++        for (int i = 0; i < major; i++)
++            for (int j = 0; j < minor; j++) {
++                std::vector<int> ring;
++                const float am = 2.0f*(float)M_PI*(i + 0.5f)/major, bm = 2.0f*(float)M_PI*(j + 0.5f)/minor;
++                for (int k = 0; k < 4; k++) {
++                    const int u = i + corner[k][0], v = j + corner[k][1];
++                    if (meshSmooth) { ring.push_back(grid[u*(minor+1) + v]); continue; }
++                    const float a = 2.0f*(float)M_PI*(u % major)/major, b = 2.0f*(float)M_PI*(v % minor)/minor;
++                    const float d = meshSize + meshSize2*cosf(b);
++                    ring.push_back(PushV(vp,vn,vu, d*cosf(a), meshSize2*sinf(b), -d*sinf(a),
++                                         cosf(bm)*cosf(am), sinf(bm), -cosf(bm)*sinf(am), (float)u/major, (float)v/minor));
++                }
++                AddFace(tris, faces3d, ring);
++            }
++        vertexSize = (int)(vp.size()/3);
++        vertex = new GLfloat[vp.size()]; for (size_t i=0;i<vp.size();i++) vertex[i]=vp[i];
++        normals = new GLbyte[vn.size()]; for (size_t i=0;i<vn.size();i++) normals[i]=vn[i];
+         uv = new GLfloat[vu.size()]; for (size_t i=0;i<vu.size();i++) uv[i]=vu[i];
+         vertexColor = new GLubyte[vertexSize*4]; for (int i=0;i<vertexSize*4;i++) vertexColor[i]=255;
+         facesSize = (int)tris.size();
 --- a/main/io/CompileGame.cpp
 +++ b/main/io/CompileGame.cpp
 @@ -1821,6 +1821,7 @@
@@ -717,7 +1125,15 @@
      "${CORE}/edit/Decimate.cpp",
 --- a/main/io/SaveW3D.cpp
 +++ b/main/io/SaveW3D.cpp
-@@ -1816,6 +1816,10 @@
+@@ -414,6 +414,7 @@
+ static void CommonFields(std::string& s, int ind, Object* o) {
+     JSang(s, ind); s += "\"name\": "; JEsc(s, o->name); s += ",\n";
+     if (!o->visible) { JSang(s, ind); s += "\"visible\": false,\n"; }
++    if (!o->selectable) { JSang(s, ind); s += "\"selectable\": false,\n"; }
+     if (const W3dStrip* strip = W3dStripOf(o)) {
+         JSang(s, ind);
+         s += "\"strip\": " + W3dStripJson(*strip) + ",\n";
+@@ -1816,6 +1817,11 @@
          case ModifierType::Decimate:           return "decimate";
          case ModifierType::Wireframe:          return "wireframe";
          case ModifierType::Displace:           return "displace";
@@ -725,10 +1141,11 @@
 +        case ModifierType::Weld:               return "weld";
 +        case ModifierType::Triangulate:        return "triangulate";
 +        case ModifierType::Smooth:             return "smooth";
++        case ModifierType::Bevel:              return "bevel";
      }
      return NULL;   // Armature va aparte (modArmature); un tipo nuevo se agrega aca y en el lector
  }
-@@ -1876,6 +1880,16 @@
+@@ -1876,6 +1882,20 @@
              s += ", \"midlevel\": "; JNum(s, d.midlevel);
              s += ", \"vertexGroup\": "; JEsc(s, d.group);
              s += ", \"invertGroup\": "; s += d.invertGroup ? "true" : "false";
@@ -737,6 +1154,10 @@
 +            s += ", \"offset\": "; JNum(s, md->solidify.offset);
 +            s += ", \"even\": "; s += md->solidify.even ? "true" : "false";
 +            s += ", \"rim\": "; s += md->solidify.rim ? "true" : "false";
++        } else if (md->type == ModifierType::Bevel) {
++            s += ", \"width\": "; JNum(s, md->bevel.width);
++            s += ", \"segments\": "; JNum(s, md->bevel.segments);
++            s += ", \"angle\": "; JNum(s, md->bevel.angle);
 +        } else if (md->type == ModifierType::Weld) {
 +            s += ", \"distance\": "; JNum(s, md->weld.distance);
 +        } else if (md->type == ModifierType::Smooth) {
@@ -745,6 +1166,132 @@
          } else if (md->type == ModifierType::Wireframe) {
              const WireframeOptions& w = md->wireframe;
              s += ", \"thickness\": "; JNum(s, w.thickness);
+--- /dev/null
++++ b/main/io/W3dPython.cpp
+@@ -0,0 +1,110 @@
++#include "io/W3dPython.h"
++
++#include <SDL2/SDL.h>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++
++#include "importers/import_obj.h"
++#include "ViewPorts/Notifications.h"
++#include "ViewPorts/PopUp/ConfirmPopup.h"
++#include "W3dLang.h"
++#include "variables.h"
++
++#ifdef __ANDROID__
++#include <jni.h>
++#endif
++
++bool W3dIsPythonScript(const std::string& path) {
++    const size_t dot = path.find_last_of('.');
++    if (dot == std::string::npos) return false;
++    std::string ext = path.substr(dot);
++    for (size_t i = 0; i < ext.size(); i++) if (ext[i] >= 'A' && ext[i] <= 'Z') ext[i] += 32;
++    return ext == ".py" || ext == ".bpy";
++}
++
++static std::string ReadText(const std::string& path) {
++    std::ifstream f(path.c_str(), std::ios::binary);
++    std::ostringstream s;
++    if (f) s << f.rdbuf();
++    return s.str();
++}
++
++// runs 'script' and returns the runner's report ("OK ..." / "ERROR: ...")
++static std::string Run(const std::string& script, const std::string& out) {
++#if defined(__ANDROID__)
++    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
++    jobject activity = env ? (jobject)SDL_AndroidGetActivity() : NULL;
++    if (!activity) return "ERROR: Android is not ready";
++    std::string report = "ERROR: could not start Python";
++    jclass cls = env->GetObjectClass(activity);
++    jmethodID method = env->GetMethodID(cls, "runPython", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
++    if (method) {
++        jstring jscript = env->NewStringUTF(script.c_str()), jout = env->NewStringUTF(out.c_str());
++        jstring result = (jstring)env->CallObjectMethod(activity, method, jscript, jout);
++        if (!env->ExceptionCheck() && result) {
++            const char* chars = env->GetStringUTFChars(result, NULL);
++            if (chars) { report = chars; env->ReleaseStringUTFChars(result, chars); }
++        }
++        if (result) env->DeleteLocalRef(result);
++        env->DeleteLocalRef(jscript);
++        env->DeleteLocalRef(jout);
++    }
++    if (env->ExceptionCheck()) env->ExceptionClear();
++    env->DeleteLocalRef(cls);
++    env->DeleteLocalRef(activity);
++    return report;
++#elif (defined(__linux__) || defined(__APPLE__) || defined(_WIN32)) && !defined(__EMSCRIPTEN__) && \
++      !defined(W3D_SYMBIAN) && !defined(__3DS__) && !defined(_arch_dreamcast) && !defined(W3D_PSP)
++    // only our own file names reach the command line, never the user's
++    const std::string log = out + ".log";
++    remove(log.c_str());
++#ifdef _WIN32
++    const std::string command = "python res/python/w3d_run.py \"" + script + "\" \"" + out + "\"";
++#else
++    const std::string command = "python3 res/python/w3d_run.py '" + script + "' '" + out + "'";
++#endif
++    const int code = system(command.c_str());
++    const std::string report = ReadText(log);
++    if (report.empty()) return code ? "ERROR: Python 3 was not found" : "ERROR: no report";
++    return report;
++#else
++    (void)script; (void)out;
++    return "ERROR: Python scripts are not available on this system";
++#endif
++}
++
++void W3dRunPythonCode(const std::string& code) {
++    char* pref = SDL_GetPrefPath("Whisk3D", "Whisk3D");
++    if (!pref) { Notify(T("Could not write the file"), true); return; }
++    const std::string script = std::string(pref) + "w3d_script.py", out = std::string(pref) + "w3d_script.obj";
++    SDL_free(pref);
++    {
++        std::ofstream f(script.c_str(), std::ios::binary);
++        f << code;
++        if (!f) { Notify(T("Could not write the file"), true); return; }
++    }
++    remove(out.c_str());
++    const std::string report = Run(script, out);
++    std::cout << "[python] " << report << std::endl;
++    const std::string first = report.substr(0, report.find('\n'));
++    if (first.compare(0, 2, "OK") != 0) { Notify(first, true); return; }
++    if (ImportOBJ(out, false)) Notify(first, false);
++    else Notify(T("Could not read the file"), true);
++    g_redraw = true;
++}
++
++static std::string gPendingScript;
++static void RunPending() {
++    const std::string code = ReadText(gPendingScript);
++    if (code.empty()) Notify(T("Could not read the file"), true);
++    else W3dRunPythonCode(code);
++}
++
++void W3dRunPythonFilePrompt(const std::string& path) {
++    gPendingScript = path;
++    if (!confirmPopup) confirmPopup = new ConfirmPopup();
++    confirmPopup->Open(T("Run this script? Only run scripts you trust: they can change your files."), RunPending);
++}
+--- /dev/null
++++ b/main/io/W3dPython.h
+@@ -0,0 +1,10 @@
++#ifndef W3D_PYTHON_H
++#define W3D_PYTHON_H
++// Blender-style (bpy) model scripts: res/python runs them and writes an OBJ, which is imported.
++// Android: CPython inside the APK (Chaquopy). Desktop: the system's python3.
++#include <string>
++
++bool W3dIsPythonScript(const std::string& path);                 // .py / .bpy
++void W3dRunPythonCode(const std::string& code);                  // runs the text and imports the result
++void W3dRunPythonFilePrompt(const std::string& path);            // asks first, then runs the file
++#endif
 --- a/main/test/commands/Objects.cpp
 +++ b/main/test/commands/Objects.cpp
 @@ -1151,7 +1151,9 @@
@@ -754,13 +1301,140 @@
 -                   (t=="displace")?(int)ModifierType::Displace:-1;
 +                   (t=="displace")?(int)ModifierType::Displace:(t=="solidify")?(int)ModifierType::Solidify:
 +                   (t=="weld")?(int)ModifierType::Weld:(t=="triangulate")?(int)ModifierType::Triangulate:
-+                   (t=="smooth")?(int)ModifierType::Smooth:-1;
++                   (t=="smooth")?(int)ModifierType::Smooth:(t=="bevel")?(int)ModifierType::Bevel:-1;
          if (type < 0) { err = "tipo de modificador desconocido: '" + t + "'"; return false; }
          UndoModAdd(m, type); m->GenerateMeshModified(); return true; // la MISMA puerta que el boton Add (deja paso de undo)
      }
+--- a/main/ui/ViewPorts/IDE.cpp
++++ b/main/ui/ViewPorts/IDE.cpp
+@@ -67,6 +67,7 @@
+     sprintf(buf, "%d", v);
+     return std::string(buf);
+ }
++#include "io/W3dPython.h"
+ static bool IdeFinishesIn(const std::string& s, const char* suf) {
+     size_t ls = s.size(), lf = 0;
+     while (suf[lf]) lf++;
+@@ -124,7 +125,7 @@
+ //  arbol vivo ya tiene las rutas resueltas (y cubre lo editado sin guardar).
+ // ---------------------------------------------------------------------------
+ static void IdeAddPath(const std::string& path, std::vector<std::string>* out) {
+-    if (!IdeFinishesIn(path, ".lua") && !IdeFinishesIn(path, ".glsl")) return; // .luac (bytecode) no se edita como texto
++    if (!IdeFinishesIn(path, ".lua") && !IdeFinishesIn(path, ".glsl") && !W3dIsPythonScript(path)) return; // .luac (bytecode) no se edita como texto
+     for (size_t i = 0; i < out->size(); i++)
+         if (IdeSameFile((*out)[i], path)) return;
+     out->push_back(path);
+@@ -159,7 +160,7 @@
+         std::vector<std::string> ents;
+         W3dProjectScriptEntries(ents);
+         for (size_t i = 0; i < ents.size(); i++)
+-            if (IdeFinishesIn(ents[i], ".lua")) IdeAddPath(ents[i], paths);
++            if (IdeFinishesIn(ents[i], ".lua") || W3dIsPythonScript(ents[i])) IdeAddPath(ents[i], paths);
+         return;
+     }
+     std::string dir = IdeFolderProject();
+@@ -168,7 +169,7 @@
+     std::vector<w3dFileSystem::DirEntry> ents;
+     if (w3dFileSystem::ListDir(folder, ents))
+         for (size_t i = 0; i < ents.size(); i++)
+-            if (!ents[i].isDir && IdeFinishesIn(ents[i].name, ".lua"))
++            if (!ents[i].isDir && (IdeFinishesIn(ents[i].name, ".lua") || W3dIsPythonScript(ents[i].name)))
+                 IdeAddPath(folder + "/" + ents[i].name, paths);
+ }
+ 
+@@ -1902,9 +1903,20 @@
+     if (b->text != t) b->text = t;
+     Button* c = BarRoleBtn(BarButtons, BRIDE_Compile);
+     const bool shader = IdeIsGLSL(file);
+-    if (c && c->visible != shader) { c->visible = shader; g_redraw = true; }
++    const bool python = W3dIsPythonScript(file);
++    if (c && c->visible != (shader || python)) { c->visible = shader || python; g_redraw = true; }
++    if (c && c->visible) {
++        const std::string label = T(python ? "Run" : "Compile");
++        if (c->text != label) { c->text = label; g_redraw = true; }
++    }
+ }
+ void IDE::CompileShader() {
++    if (W3dIsPythonScript(file)) {   // the "Run" button: what is in the editor, saved or not
++        std::string code;
++        for (size_t i = 0; i < lines.size(); i++) code += lines[i] + "\n";
++        W3dRunPythonCode(code);
++        return;
++    }
+     if (!IdeIsGLSL(file)) return;
+     bool used = false;
+     for (size_t i = 0; i < Materials.size() && !used; i++) used = Materials[i] && Materials[i]->shaderFile == file;
 --- a/main/ui/ViewPorts/LayoutInput.cpp
 +++ b/main/ui/ViewPorts/LayoutInput.cpp
-@@ -6344,7 +6344,10 @@
+@@ -41,6 +41,7 @@
+ #include "ViewPorts/Pick3D.h"  // pick/seleccion 3D + loop cut (extraido a su propio archivo)
+ #include "input/W3dClipboard.h"      // el portapapeles del sistema (cortar / copiar / pegar objetos)
+ #include <time.h>              // (la carpeta de cada copia)
++#include "io/W3dPython.h"
+ #include "edit/BoxSelect.h"    // Box Select (tecla B / menu Select)
+ #include "ViewPorts/ViewPort3D.h"
+ #include "ViewPorts/Outliner.h"
+@@ -1878,6 +1879,7 @@
+ void AddCube(){     AfterCreateAdd(NewMesh(MeshType::cube, NULL, false)); }
+ void AddCircle(){   AfterCreateAdd(NewMesh(MeshType::circle, NULL, false)); }
+ void AddUVSphere(){ AfterCreateAdd(NewMesh(MeshType::UVsphere, NULL, false)); }
++void AddTorus(){    AfterCreateAdd(NewMesh(MeshType::torus, NULL, false)); }
+ void AddCone(){     AfterCreateAdd(NewMesh(MeshType::cone, NULL, false)); }
+ void AddCylinder(){ AfterCreateAdd(NewMesh(MeshType::cylinder, NULL, false)); }
+ // el Core lo bautiza "Empty" (no conoce T()): como la luz y el sonido, el editor le pone el nombre en el idioma
+@@ -2431,6 +2433,9 @@
+     OpenFileBrowser(T("Load UI"), T("Open"), ".w3dui .json", UIImportPicked);
+ }
+ 
++static void PythonScriptPicked(const std::string& path) { W3dRunPythonFilePrompt(path); }
++void AddPythonScript() { OpenFileBrowser(T("Run Python script"), T("Open"), ".py .bpy", PythonScriptPicked); }
++
+ // submenu Imports (OBJ/FBX/glTF/GLB/STL). Nombres de formato: NO se traducen (son marcas).
+ static const MenuDef ADD_IMPORTS[] = {
+     { "OBJ",  AddImportObj,  NULL, ICON(IconType::mesh) },
+@@ -2439,6 +2444,7 @@
+     { "GLB",  AddImportGlb,  NULL, ICON(IconType::mesh) },
+     { "STL",  AddImportStl,  NULL, ICON(IconType::mesh) },
+     { "Whisk3D UI", AddImportUI, NULL, ICON(IconType::texture) },
++    { "Python (bpy)", AddPythonScript, NULL, ICON(IconType::script) },
+ };
+ 
+ // submenu Mesh: las PRIMITIVAS. Eran 8 de las 19 filas del menu Add y lo hacian una
+@@ -2451,6 +2457,7 @@
+     { "UV Sphere",  AddUVSphere,        NULL, ICON(IconType::circle) },
+     { "Cone",       AddCone,            NULL, ICON(IconType::cone) },
+     { "Cylinder",   AddCylinder,        NULL, ICON(IconType::cylinder) },
++    { "Torus",      AddTorus,           NULL, ICON(IconType::circle) },
+     { "Vertex",     AddVertex,          NULL, ICON(IconType::mesh) },
+ };
+ 
+@@ -5173,7 +5180,7 @@
+ void LayoutIDELoadLua(IDE* ide, const std::string& path) { gIDEMenuOf = ide; IDELoadLuaPicked(path); }
+ static void LayoutActionIDEScript(int id) {
+     IDE* ide = gIDEMenuOf;
+-    if (ide && id == kIDELoadLua) { OpenFileBrowser(T("Load script"), T("Open"), ".lua", IDELoadLuaPicked); return; }
++    if (ide && id == kIDELoadLua) { OpenFileBrowser(T("Load script"), T("Open"), ".lua .py .bpy", IDELoadLuaPicked); return; }
+     if (!ide || id < 0 || id >= (int)gIDEScriptPaths.size()) return;
+     const std::string& path = gIDEScriptPaths[id];
+     if (path == ide->file) return; // ya es el abierto
+@@ -5288,6 +5295,7 @@
+     std::string low = ext; for (size_t i = 0; i < low.size(); i++) low[i] = (char)tolower((unsigned char)low[i]);
+     const bool shader = (low == ".glsl" || low == ".frag" || low == ".vert" || low == ".shader");
+     const char* tmpl = shader ? W3dShaderTemplate()
++                              : W3dIsPythonScript(low) ? "import bpy\n\nbpy.ops.mesh.primitive_torus_add(major_radius=1.0, minor_radius=0.25)\n"
+                               : (low == ".lua" ? "-- un script de Whisk3D: start() una vez al empezar, update(dt) en cada cuadro\n"
+                                                  "function start()\nend\n\nfunction update(dt)\nend\n" : "");
+     std::string path;
+@@ -5367,7 +5375,7 @@
+         case IDEA_SaveAs: IDEOpenSaveAs(ide); break;
+         case IDEA_ToW3d:       IDEMoveToW3d(ide); break;
+         case IDEA_OutsideW3d:    OpenFileBrowser(T("Save outside the .w3d..."), T("Use this folder"), ".lua", IDEOutsidePicked, true); break;
+-        case IDEA_Load:      gIDEMenuOf = ide; OpenFileBrowser(T("Load script"), T("Open"), ".lua", IDELoadLuaPicked); break;
++        case IDEA_Load:      gIDEMenuOf = ide; OpenFileBrowser(T("Load script"), T("Open"), ".lua .py .bpy", IDELoadLuaPicked); break;
+         case IDEA_New:       IDEOpenNewFile(); break;
+     }
+     g_redraw = true;
+@@ -6344,7 +6352,10 @@
          g_redraw = true; return;
      }
      int dt = (aId == 361) ? SelVertex : (aId == 362) ? SelEdge : SelFace;
@@ -772,6 +1446,105 @@
      g_redraw = true;
  }
  
+--- a/main/ui/ViewPorts/Outliner.cpp
++++ b/main/ui/ViewPorts/Outliner.cpp
+@@ -176,6 +176,7 @@
+ bool g_outShowRoutines = true;
+ bool g_outShowEyes = true;
+ bool g_outShowRender = true;
++bool g_outShowSelectable = true;
+ static bool OutHidden(Object* o) {
+     if (o && o->IsLocalPrefabContent()) return true;
+     if (W3dStripIsAttachedAudio(o)) return true;
+@@ -656,10 +657,10 @@
+     //esto es para recortar y que no se ponga el texto encima de los ojos de la derecha
+     w3dEngine::Enable(w3dEngine::ScissorTest);
+     if (scrollX){
+-        w3dEngine::Scissor(x, glY + marginGS, width - 2*IconSizeGS - gapGS - marginGS - borderGS - gapGS - (scrollY ? (GlobalScale*9 + gapGS) : 0), height - marginGS); // - ojos+camaras+barra
++        w3dEngine::Scissor(x, glY + marginGS, width - 3*IconSizeGS - 2*gapGS - marginGS - borderGS - gapGS - (scrollY ? (GlobalScale*9 + gapGS) : 0), height - marginGS); // - ojos+camaras+barra
+     }
+     else {
+-        w3dEngine::Scissor(x, glY, width - 2*IconSizeGS - gapGS - marginGS - borderGS - gapGS - (scrollY ? (GlobalScale*9 + gapGS) : 0), height); // - ojos+camaras+barra
++        w3dEngine::Scissor(x, glY, width - 3*IconSizeGS - 2*gapGS - marginGS - borderGS - gapGS - (scrollY ? (GlobalScale*9 + gapGS) : 0), height); // - ojos+camaras+barra
+     }
+ 
+     cullBaseY = PosY + borderGS + BarTopOffset(); rowDFS = 0; // culling: Y de la 1er fila del recorrido de NOMBRES
+@@ -897,6 +898,14 @@
+     if (RowInView(row)) {
+         w3dEngine::PushMatrix();
+         w3dEngine::Translatef(0, (GLfloat)OutYOfRow((int)row), 0);
++        // selectable toggle, one column left of the eye
++        if (g_outShowSelectable && !OutIsRoot(obj)) {
++            w3dEngine::PushMatrix();
++            w3dEngine::Translatef(g_outShowRender ? -(GLfloat)(IconSizeGS + gapGS) : 0.0f, 0, 0);
++            SetColorID(ColorID::grayUI, obj->selectable ? 1.0f : 0.5f);
++            W3dDrawStrip4(IconMesh, IconsUV[static_cast<size_t>(obj->selectable ? IconType::selection : IconType::lock)]->uvs);
++            w3dEngine::PopMatrix();
++        }
+         // OJO (visible): ocultado por si mismo o por un PADRE oculto -> tenue. Sin la columna de la CAMARA, el ojo
+         // ocupa su lugar (pegado a la derecha)
+         if (!g_outShowRender) w3dEngine::Translatef((GLfloat)(IconSizeGS + gapGS), 0, 0);
+@@ -1592,6 +1601,19 @@
+     // lugar (pegado a la derecha)
+     if (!g_outShowRender) { inEye = inCamera; inCamera = false; }
+     if (!g_outShowEyes) inEye = false;
++    // selectable column: left of the eye's place
++    const int eyeLeft = width - (g_outShowRender ? 2*IconSizeGS + gapGS : IconSizeGS) - marginGS - borderGS - reserveBar;
++    const bool inSelectable = g_outShowSelectable && (mx - x) >= eyeLeft - gapGS - IconSizeGS && (mx - x) < eyeLeft - gapGS;
++    if (inSelectable && !hv.rig && !hv.arm2d && hv.obj && !OutIsRoot(hv.obj)) {
++        UndoGroupStart();
++        UndoCaptureVisibilityOf(hv.obj);
++        hv.obj->selectable = !hv.obj->selectable;
++        if (!hv.obj->selectable && hv.obj->select) { UndoCaptureSelection(); hv.obj->Deselect(); }
++        UndoGroupEnd();
++        extern void W3dTouchedChanges(); W3dTouchedChanges();
++        g_redraw = true;
++        return;
++    }
+     // Las filas virtuales tienen su propia selección y quedan fuera del arrastre de objetos.
+     if (hv.rig) {
+         dragObject = NULL;
+--- a/main/ui/ViewPorts/OutlinerResources.cpp
++++ b/main/ui/ViewPorts/OutlinerResources.cpp
+@@ -708,8 +708,8 @@
+ // ---- VISTA: Escena / Biblioteca / cada libreria + vincular / desvincular ----
+ enum { VIS_LINK = 900, VIS_GRID = 901, VIS_UNLINK = 950 };
+ // filtros de la vista Escena (checks: el menu queda abierto; la accion solo redibuja)
+-enum { VIS_SHOW_CONSTRUCTOR = 880, VIS_SHOW_ROUTINES, VIS_SHOW_EYES, VIS_SHOW_RENDER };
+-extern bool g_outShowConstructor, g_outShowRoutines, g_outShowEyes, g_outShowRender;
++enum { VIS_SHOW_CONSTRUCTOR = 880, VIS_SHOW_ROUTINES, VIS_SHOW_EYES, VIS_SHOW_SELECTABLE, VIS_SHOW_RENDER };
++extern bool g_outShowConstructor, g_outShowRoutines, g_outShowEyes, g_outShowRender, g_outShowSelectable;
+ static void PickedLib(const std::string& path) {
+     std::string reason;
+     if (!W3dExtLibLink(path, &reason)) { Notify(std::string(T("Not linked")) + ": " + T(reason.c_str()), true); return; }
+@@ -809,6 +809,7 @@
+         gMenuOptions->AddCheck(T("Constructor"), VIS_SHOW_CONSTRUCTOR, &g_outShowConstructor);
+         gMenuOptions->AddCheck(T("Routines"), VIS_SHOW_ROUTINES, &g_outShowRoutines);
+         gMenuOptions->AddCheck(T("Visibility icons"), VIS_SHOW_EYES, &g_outShowEyes, (int)IconType::visible);
++        gMenuOptions->AddCheck(T("Selectable icons"), VIS_SHOW_SELECTABLE, &g_outShowSelectable, (int)IconType::selection);
+         gMenuOptions->AddCheck(T("Render icons"), VIS_SHOW_RENDER, &g_outShowRender, (int)IconType::camera);
+     }
+ }
+--- a/main/ui/ViewPorts/Pick3D.cpp
++++ b/main/ui/ViewPorts/Pick3D.cpp
+@@ -79,7 +79,7 @@
+ 
+ // Tipos seleccionables por click: mallas, guias del viewport y objetos con icono.
+ static bool PickSelectable(Object* obj) {
+-    if (!obj->visible) return false;
++    if (!obj->visible || !obj->selectable) return false;
+     ObjectType t = obj->getType();
+     // si el overlay de ese TIPO esta oculto (submenu "Objects"), tampoco se puede pickear (no se ve -> no se clickea).
+     extern bool g_showLights, g_showCamera, g_showEmpty;
+@@ -1096,7 +1096,7 @@
+         if (!c || c->IsLocalPrefabContent()) continue;
+         // (las RUTINAS -sin transformacion: Constructor, Limpiar pantalla- no estan en la escena 3D: una caja o el pincel
+         //  que pasaba por el origen las elegia)
+-        if (c->getType() != ObjectType::collection && c->visible && !c->noTransform) out.push_back(c);
++        if (c->getType() != ObjectType::collection && c->visible && c->selectable && !c->noTransform) out.push_back(c);
+         BoxCollect(c, out);   // las colecciones no se seleccionan, pero sus hijos si
+     }
+ }
 --- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
 +++ b/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
 @@ -8,6 +8,10 @@
@@ -841,7 +1614,38 @@
      if (mode == TrianglesToQuads) {
          TrianglesToQuadsOptions& o = LayoutTrianglesToQuadsOptions();
          group = new GroupPropertie(T("Triangles to Quads"));
-@@ -593,6 +639,17 @@
+@@ -305,11 +351,29 @@
+                        : (m->meshType == (int)MeshType::UVsphere) ? "Add UV Sphere"
+                        : (m->meshType == (int)MeshType::cone)     ? "Add Cone"
+                        : (m->meshType == (int)MeshType::cylinder) ? "Add Cylinder"
++                       : (m->meshType == (int)MeshType::torus)    ? "Add Torus"
+                                                                   : "Add Circle";
+     group = new GroupPropertie(T(title));
+     group->valueWidth = 0.5f;
+ 
+-    if (m->meshType == (int)MeshType::circle){
++    if (m->meshType == (int)MeshType::torus){
++        struct Row { const char* name; float* value; float step, drag, low, high; bool whole; };
++        const Row rows[4] = {
++            { "Major Segments", &gRedoVertsF,  1.0f,  0.1f,  3.0f,  200.0f,  true },
++            { "Minor Segments", &gRedoVerts2F, 1.0f,  0.1f,  3.0f,  64.0f,   true },
++            { "Major Radius",   &m->meshSize,  0.05f, 0.02f, 0.01f, 1000.0f, false },
++            { "Minor Radius",   &m->meshSize2, 0.01f, 0.01f, 0.01f, 1000.0f, false } };
++        for (int i = 0; i < 4; i++) {
++            PropFloat* p = new PropFloat(T(rows[i].name));
++            p->value = rows[i].value; p->fineStep = p->thickStep = rows[i].step; p->dragStep = rows[i].drag;
++            p->SetRange(rows[i].low, rows[i].high); p->onChange = RedoOnChange; p->centered = true;
++            p->integer = p->arrows = rows[i].whole;
++            group->properties.push_back(p);
++        }
++        PropBool* smooth = new PropBool(T("Shade Smooth"));
++        smooth->value = &m->meshSmooth; smooth->onChange = RedoOnChange;
++        group->properties.push_back(smooth);
++    } else if (m->meshType == (int)MeshType::circle){
+         PropFloat* radius = new PropFloat(T("Radius"));
+         radius->value = &m->meshSize;
+         radius->fineStep = 0.05f; radius->thickStep = 0.05f; // flechas: +-0.05 (fino)
+@@ -593,6 +657,17 @@
      PopUpActive = gRedoPanel;
  }
  
@@ -890,21 +1694,23 @@
  // el panel tiene que cerrarse, porque sus campos apuntan a MIEMBROS de ella y los ESCRIBEN.
 --- a/main/ui/ViewPorts/Properties.h
 +++ b/main/ui/ViewPorts/Properties.h
-@@ -672,6 +672,8 @@
+@@ -672,6 +672,9 @@
      PropBool* propDecSymmetry; PropBool* propDecTriangulate; PropBool* propDecInvert;
      PropBool* propDecPlanar[6];
      PropLabel* propDecFaces;
 +    PropFloat* propSolidThickness; PropFloat* propSolidOffset; PropBool* propSolidEven; PropBool* propSolidRim;
++    PropFloat* propBevelWidth; PropFloat* propBevelSegments; PropFloat* propBevelAngle; PropButton* propModCopySelected;
 +    PropFloat* propWeldDistance; PropFloat* propSmoothFactor; PropFloat* propSmoothRepeat;
      PropFloat* propWireThickness; PropFloat* propWireOffset;
      PropBool* propWireBoundary; PropBool* propWireReplace; PropBool* propWireEven; PropBool* propWireRelative;
      PropButton* propDisplaceTexture; PropButton* propDisplaceCoords; PropButton* propDisplaceDirection;
 --- a/main/ui/ViewPorts/PropsMeshModifiers.cpp
 +++ b/main/ui/ViewPorts/PropsMeshModifiers.cpp
-@@ -73,6 +73,10 @@
+@@ -73,6 +73,11 @@
          MenuAddModifier->Add(T("Decimate"),            ModifierType::Decimate);
          MenuAddModifier->Add(T("Wireframe"),           ModifierType::Wireframe);
          MenuAddModifier->Add(T("Displace"),            ModifierType::Displace);
++        MenuAddModifier->Add(T("Bevel"),               ModifierType::Bevel);
 +        MenuAddModifier->Add(T("Solidify"),            ModifierType::Solidify);
 +        MenuAddModifier->Add(T("Weld"),                ModifierType::Weld);
 +        MenuAddModifier->Add(T("Triangulate"),         ModifierType::Triangulate);
@@ -912,7 +1718,37 @@
          MenuAddModifier->Add(T("Boolean"),             ModifierType::Boolean);
          MenuAddModifier->Add(T("Culling"),             ModifierType::CullingTri); // PVS por triangulo (estilo PS1)
          MenuAddModifier->Add(T("Scatter"),             ModifierType::Scatter);    // copias de otros objetos sobre la malla
-@@ -954,6 +958,31 @@
+@@ -174,6 +179,29 @@
+ }
+ }
+ 
++// adds a copy of the active modifier to every other selected mesh, as ONE undo step
++static void CopyModifierToSelected() {
++    Mesh* source = MaterialMesh();
++    if (!source || source->activeModifier < 0 || source->activeModifier >= (int)source->modifiers.size() ||
++        !source->modifiers[source->activeModifier]) return;
++    const CopiedMeshModifier copied(*source->modifiers[source->activeModifier]);
++    int done = 0;
++    UndoGroupStart();
++    for (size_t i = 0; i < ObjSelects.size(); i++) {
++        Object* o = ObjSelects[i];
++        if (!o || o == source || o->getType() != ObjectType::mesh) continue;
++        Mesh* mesh = (Mesh*)o;
++        if (W3dReadOnlyMeshNotice(mesh, false)) continue;
++        std::vector<Modifier*> incoming(1, copied.Instantiate(mesh));
++        W3dUndoModAppend(mesh, incoming);
++        mesh->GenerateMeshModified();
++        done++;
++    }
++    UndoGroupEnd();
++    if (done) { W3dTouchedChanges(); g_redraw = true; }
++    else Notify(T("Select other mesh objects first"), true);
++}
++
+ // ===== props del modificador MIRROR (tarjeta de abajo): helper + acciones (param change / target / apply) =====
+ static Modifier* ActiveModUI(){
+     if (!ActiveObj || ActiveObj->getType()!=ObjectType::mesh) return NULL;
+@@ -954,6 +982,46 @@
      propWireThickness->onChange = propWireOffset->onChange = ActionWireframeChanged;
      propWireBoundary->onChange = propWireReplace->onChange = propWireEven->onChange =
          propWireRelative->onChange = ActionWireframeChanged;
@@ -937,6 +1773,21 @@
 +    propSolidThickness->onChange = propSolidOffset->onChange = propWeldDistance->onChange =
 +        propSmoothFactor->onChange = propSmoothRepeat->onChange = ActionWireframeChanged;
 +    propSolidEven->onChange = propSolidRim->onChange = ActionWireframeChanged;
++    propBevelWidth = new PropFloat(T("Width"));
++    propBevelWidth->SetRange(0.0f, 1000.0f);
++    propBevelWidth->fineStep = 0.01f; propBevelWidth->dragStep = 0.005f;
++    propBevelSegments = new PropFloat(T("Segments"));
++    propBevelSegments->SetRange(1.0f, 12.0f); propBevelSegments->integer = true;
++    propBevelSegments->fineStep = 1.0f; propBevelSegments->dragStep = 0.05f;
++    propBevelAngle = new PropFloat(T("Angle"));
++    propBevelAngle->SetRange(0.0f, 180.0f);
++    propBevelAngle->fineStep = 1.0f; propBevelAngle->dragStep = 0.5f;
++    propBevelWidth->onChange = propBevelSegments->onChange = propBevelAngle->onChange = ActionWireframeChanged;
++    propModifierProps->properties.push_back(propBevelWidth);
++    propModifierProps->properties.push_back(propBevelSegments);
++    propModifierProps->properties.push_back(propBevelAngle);
++    propModCopySelected = new PropButton(T("Copy to Selected"), IconType::object);
++    propModCopySelected->action = CopyModifierToSelected;
 +    PropertieBase* simpleFields[] = { propSolidThickness, propSolidOffset, propSolidEven, propSolidRim,
 +        propWeldDistance, propSmoothFactor, propSmoothRepeat };
 +    for (size_t i = 0; i < sizeof(simpleFields)/sizeof(simpleFields[0]); ++i)
@@ -944,7 +1795,15 @@
      PropertieBase* wireFields[] = { propWireThickness, propWireOffset, propWireBoundary,
          propWireReplace, propWireEven, propWireRelative };
      for (size_t i = 0; i < sizeof(wireFields)/sizeof(wireFields[0]); ++i)
-@@ -1155,7 +1184,7 @@
+@@ -1117,6 +1185,7 @@
+     propBtnApplyMod = new PropButton(T("Apply Modifier"));
+     propBtnApplyMod->action = PropsApplyMeshModifier;
+     propModifierProps->properties.push_back(propBtnApplyMod);
++    propModifierProps->properties.push_back(propModCopySelected);
+     GroupProperties.push_back(propModifierProps);
+ }
+ 
+@@ -1155,7 +1224,7 @@
          const bool isDecimate = mod && mod->type == ModifierType::Decimate;
          WireframeOptions* wire = mod && mod->type == ModifierType::Wireframe ? &mod->wireframe : NULL;
          DisplaceOptions* displacement = mod && mod->type == ModifierType::Displace ? &mod->displace : NULL;
@@ -953,7 +1812,7 @@
          propDisplaceTexture->hidden = propDisplaceCoords->hidden = propDisplaceDirection->hidden =
              propDisplaceGroup->hidden = !displacement;
          propDisplaceStrength->value = displacement ? &displacement->strength : NULL;
-@@ -1168,6 +1197,15 @@
+@@ -1168,6 +1237,20 @@
              propDisplaceDirection->button->text = DisplaceDirectionName(displacement->direction);
              propDisplaceGroup->button->text = displacement->group.empty() ? std::string(T("None")) : displacement->group;
          }
@@ -963,35 +1822,153 @@
 +        propSolidOffset->value = solid ? &solid->offset : NULL;
 +        propSolidEven->value = solid ? &solid->even : NULL;
 +        propSolidRim->value = solid ? &solid->rim : NULL;
++        BevelModOptions* bev = mod && mod->type == ModifierType::Bevel ? &mod->bevel : NULL;
++        propBevelWidth->value = bev ? &bev->width : NULL;
++        propBevelSegments->value = bev ? &bev->segments : NULL;
++        propBevelAngle->value = bev ? &bev->angle : NULL;
++        propModCopySelected->hidden = !mod;
 +        propWeldDistance->value = mod && mod->type == ModifierType::Weld ? &mod->weld.distance : NULL;
 +        propSmoothFactor->value = smoothing ? &smoothing->factor : NULL;
 +        propSmoothRepeat->value = smoothing ? &smoothing->iterations : NULL;
          propWireThickness->value = wire ? &wire->thickness : NULL;
          propWireOffset->value = wire ? &wire->offset : NULL;
          propWireBoundary->value = wire ? &wire->boundary : NULL;
+--- a/main/undo/Undo.cpp
++++ b/main/undo/Undo.cpp
+@@ -514,14 +514,17 @@
+     Object* obj;
+     bool    visible;   // estado GUARDADO (para el swap)
+     bool    renderable;   // (la camarita del outliner: si sale en el render; va en el mismo paso)
++    bool    selectable;
+ public:
+-    VisibilityUndo(Object* o) : obj(o), visible(o ? o->visible : true), renderable(o ? o->renderable : true) {}
++    VisibilityUndo(Object* o) : obj(o), visible(o ? o->visible : true), renderable(o ? o->renderable : true),
++                              selectable(o ? o->selectable : true) {}
+     void Apply() {
+         if (!obj) return;
+         bool cur = obj->visible;
+         obj->visible = visible;
+         visible = cur;                        // guarda lo vivo (para rehacer)
+         cur = obj->renderable; obj->renderable = renderable; renderable = cur;
++        cur = obj->selectable; obj->selectable = selectable; selectable = cur;
+         extern bool w3dRenderLights;          // fwd-decl: evita el header pesado de gfx en el build de Symbian
+         if (!obj->visible && w3dRenderLights) TurnOffChildLights(obj);
+     }
+--- a/platform/android/app/build.gradle
++++ b/platform/android/app/build.gradle
+@@ -1,4 +1,5 @@
+ apply plugin: 'com.android.application'
++apply plugin: 'com.chaquo.python'
+ 
+ // Version = fecha de compilacion YY.MM.DD (mismo criterio que el .deb / .exe).
+ def buildDate = new Date().format('yy.MM.dd')
+@@ -30,7 +31,7 @@
+     compileSdkVersion 36
+     defaultConfig {
+         applicationId "com.whisk3d"
+-        minSdkVersion forPlay ? 24 : 21
++        minSdkVersion 24   // Chaquopy (Python) needs Android 7.0
+         targetSdkVersion 36
+         versionCode buildCode
+         versionName buildDate
+@@ -84,6 +85,11 @@
+ // SIN androidx: SDLActivity extiende la Activity de Android y el tema es el del sistema (styles.xml). appcompat 1.1.0
+ // solo ponia el padre del tema y traia fragment 1.1.0, activity 1.0.0, core, lifecycle... que Google Play marca como
+ // versiones obsoletas. Si algun dia hace falta una libreria androidx, que sea una version actual.
++// bpy scripts: the Python sources live in res/python (also used by the desktop builds)
++chaquopy {
++    defaultConfig { version "3.11" }   // 3.11 still supports 32 bit ARM
++    sourceSets { getByName("main") { srcDirs = ["../../../res/python"] } }
++}
+ dependencies {
+     implementation fileTree(include: ['*.jar'], dir: 'libs')
+ }
+--- a/platform/android/app/proguard-rules.pro
++++ b/platform/android/app/proguard-rules.pro
+@@ -92,6 +92,9 @@
+ #     hasNotch: main/app/W3dKeyboard.cpp   -   vibrate: libs/Whisk3DCore/input/W3dVibrate.cpp
+ #     (los nombres tienen que ser los de Whisk3DActivity.java: si se renombran alla, aca tambien; lo verifica
+ #      tools/android_jni_check.py despues de cada bundleRelease)
++-keepclassmembers class com.whisk3d.Whisk3DActivity {
++    public java.lang.String runPython(java.lang.String, java.lang.String);
++}
+ -keep,includedescriptorclasses class com.whisk3d.Whisk3DActivity {
+     java.lang.String[] w3dStorageBookmarks();
+     boolean videoOpen(java.lang.String, int, int, int, int);
+--- a/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java
++++ b/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java
+@@ -241,4 +241,16 @@
+             if (v != null) v.vibrate(ms);
+         } catch (Exception e) {}
+     }
++
++    // Called from C++ (main/io/W3dPython.cpp): runs a bpy script with the Python packed in the APK.
++    public String runPython(String script, String out) {
++        try {
++            if (!com.chaquo.python.Python.isStarted()) {
++                com.chaquo.python.Python.start(new com.chaquo.python.android.AndroidPlatform(getApplicationContext()));
++            }
++            return com.chaquo.python.Python.getInstance().getModule("w3d_run").callAttr("run", script, out).toString();
++        } catch (Throwable e) {
++            return "ERROR: " + e;
++        }
++    }
+ }
+--- a/platform/android/build.gradle
++++ b/platform/android/build.gradle
+@@ -7,6 +7,7 @@
+     }
+     dependencies {
+         classpath 'com.android.tools.build:gradle:8.7.3'
++        classpath 'com.chaquo.python:gradle:17.0.0'   // CPython inside the APK (bpy scripts)
+     }
+ }
+ 
 --- a/platform/symbian/group/Whisk3D.mmp
 +++ b/platform/symbian/group/Whisk3D.mmp
-@@ -197,6 +197,7 @@
+@@ -197,6 +197,9 @@
  SOURCE          ScatterMod.cpp // modificador Scatter: copias de otros objetos sobre la malla (C++03)
  SOURCE          Decimate.cpp
  SOURCE          Wireframe.cpp
 +SOURCE          SimpleModifiers.cpp
++SOURCEPATH      ..\..\..\main\io
++SOURCE          W3dPython.cpp
  SOURCEPATH      ..\..\..\main\edit
  SOURCE          RoutineEditor.cpp // validacion de las rutinas antes de dibujarlas (solo el editor)
  
 --- a/res/languages/es.txt
 +++ b/res/languages/es.txt
-@@ -165,7 +165,9 @@
+@@ -53,6 +53,7 @@
+ (unnamed)	(sin nombre)
+ 16-bit textures	Texturas de 16 bits
+ 2D Armature Animation	Animación de Armature 2D
++Add Torus	Anadir toroide
+ Animation Curves	Curvas de animación
+ 2D Cursor	Cursor 2D
+ 2D Editor	Editor 2D
+@@ -165,9 +166,21 @@
  End Speed	Velocidad final
  FXAA Fast	FXAA rápido
  FXAA Quality	FXAA calidad
 +Fill Rim	Rellenar borde
  Lock axes	Bloquear ejes
++Major Radius	Radio mayor
++Major Segments	Segmentos mayores
++Minor Radius	Radio menor
++Minor Segments	Segmentos menores
++Run	Ejecutar
++Run Python script	Ejecutar script de Python
++Run this script? Only run scripts you trust: they can change your files.	Ejecutar este script? Solo ejecuta scripts de confianza: pueden cambiar tus archivos.
++Select other mesh objects first	Primero selecciona otras mallas
++Selectable icons	Iconos de seleccionable
 +Solidify	Solidificar
  Start Speed	Velocidad inicial
  Temporal (TAA)	Temporal (TAA)
++Torus	Toroide
  Viewport antialiasing	Antialiasing 3D
-@@ -2339,6 +2341,7 @@
+ Any mode	Cualquier modo
+ Any orientation	Todas
+@@ -2339,6 +2352,7 @@
  Weight	Peso
  Weights	Pesos
  Weight Paint	Pintura de Pesos
@@ -1000,8 +1977,849 @@
  Width	Ancho
  Width Type	Tipo de ancho
 --- /dev/null
++++ b/res/python/bmesh.py
+@@ -0,0 +1,64 @@
++"""Minimal bmesh: new(), verts/edges/faces .new(), from_mesh(), to_mesh(), free()."""
++
++
++class _Vert:
++    def __init__(self, co):
++        from mathutils import Vector
++        self.co = Vector(co)
++        self.index = -1
++
++
++class _Face:
++    def __init__(self, verts):
++        self.verts = list(verts)
++        self.smooth = False
++        self.material_index = 0
++
++
++class _Seq(list):
++    def __init__(self, make):
++        list.__init__(self)
++        self._make = make
++
++    def new(self, *args):
++        item = self._make(*args)
++        self.append(item)
++        return item
++
++    def ensure_lookup_table(self): pass
++
++    def index_update(self):
++        for i, v in enumerate(self):
++            v.index = i
++
++
++class BMesh:
++    def __init__(self):
++        self.verts = _Seq(lambda co=(0, 0, 0): _Vert(co))
++        self.faces = _Seq(lambda verts: _Face(verts))
++        self.edges = _Seq(lambda verts: list(verts))
++
++    def from_mesh(self, mesh):
++        made = [self.verts.new(v.co) for v in mesh.vertices]
++        for p in mesh.polygons:
++            f = self.faces.new([made[i] for i in p.vertices])
++            f.smooth, f.material_index = p.use_smooth, p.material_index
++
++    def to_mesh(self, mesh):
++        del mesh.vertices[:], mesh.polygons[:], mesh.edges[:]
++        self.verts.index_update()
++        mesh.from_pydata([v.co for v in self.verts], [(a.index, b.index) for a, b in self.edges],
++                         [[v.index for v in f.verts] for f in self.faces])
++        for p, f in zip(mesh.polygons, self.faces):
++            p.use_smooth, p.material_index = f.smooth, f.material_index
++
++    def normal_update(self): pass
++    def free(self): pass
++
++
++def new():
++    return BMesh()
++
++
++def __getattr__(name):
++    raise AttributeError("bmesh.%s is not supported by Whisk3D" % name)
+--- /dev/null
++++ b/res/python/bpy.py
+@@ -0,0 +1,446 @@
++"""Whisk3D's stand-in for Blender's `bpy`: the part used to GENERATE MODELS.
++
++It is not Blender. Scripts build meshes and objects in memory (Z is up, as in Blender)
++and w3d_run.py writes them out as an OBJ file that the app imports.
++Anything missing raises an error that names it.
++"""
++import math
++import sys
++import types as _types
++
++from mathutils import Vector, Euler, Matrix
++
++_warned = set()
++
++
++def _warn(text):
++    if text not in _warned:
++        _warned.add(text)
++        print("Warning: " + text)
++
++
++def _unsupported(name):
++    raise AttributeError("%s is not supported by Whisk3D's bpy" % name)
++
++
++class _Guard(_types.SimpleNamespace):
++    """A namespace that says which name is missing."""
++    def __getattr__(self, name):
++        _unsupported("%s.%s" % (self.__dict__.get("_path", "bpy"), name))
++
++
++class _Collection:
++    """Named list, like bpy.data.objects."""
++    def __init__(self, factory=None):
++        self._items = []
++        self._factory = factory
++
++    def new(self, name, *args, **kw):
++        if self._factory is None:
++            _unsupported("new() here")
++        base, n = name, 0
++        while any(i.name == name for i in self._items):
++            n += 1
++            name = "%s.%03d" % (base, n)
++        item = self._factory(name, *args, **kw)
++        self._items.append(item)
++        return item
++
++    def link(self, item):
++        if item not in self._items:
++            self._items.append(item)
++
++    def unlink(self, item):
++        if item in self._items:
++            self._items.remove(item)
++
++    def remove(self, item, do_unlink=True):
++        self.unlink(item)
++        for c in [context.scene.collection] + data.collections._items:
++            c.objects.unlink(item)
++        if context.active_object is item:
++            context.view_layer.objects.active = None
++
++    def get(self, name, default=None):
++        return next((i for i in self._items if i.name == name), default)
++
++    def __getitem__(self, key):
++        if isinstance(key, str):
++            found = self.get(key)
++            if found is None:
++                raise KeyError(key)
++            return found
++        return self._items[key]
++
++    def __contains__(self, key):
++        return self.get(key) is not None if isinstance(key, str) else key in self._items
++
++    def __iter__(self): return iter(list(self._items))
++    def __len__(self): return len(self._items)
++
++
++class MeshVertex:
++    def __init__(self, co, index):
++        self._co = Vector(co)
++        self.index = index
++        self.select = True
++
++    co = property(lambda s: s._co, lambda s, v: setattr(s, "_co", Vector(v)))
++
++
++class MeshPolygon:
++    def __init__(self, vertices, index):
++        self.vertices = list(vertices)
++        self.index = index
++        self.use_smooth = False
++        self.material_index = 0
++        self.select = True
++
++
++class Mesh:
++    def __init__(self, name):
++        self.name = name
++        self.vertices = []
++        self.polygons = []
++        self.edges = []
++        self.materials = _Materials()
++
++    def from_pydata(self, vertices, edges, faces, shade_flat=True):
++        base = len(self.vertices)
++        for v in vertices:
++            self.vertices.append(MeshVertex(v, len(self.vertices)))
++        total = len(self.vertices)
++        for f in faces:
++            ids = [base + int(i) for i in f]
++            if any(i < base or i >= total for i in ids):
++                raise ValueError("face %r uses a vertex that does not exist" % (list(f),))
++            p = MeshPolygon(ids, len(self.polygons))
++            p.use_smooth = not shade_flat
++            self.polygons.append(p)
++        self.edges.extend((base + e[0], base + e[1]) for e in edges)
++
++    def update(self, *a, **k): pass
++    def validate(self, *a, **k): return False
++    def calc_normals(self): pass
++
++    def shade_smooth(self):
++        for p in self.polygons: p.use_smooth = True
++
++    def shade_flat(self):
++        for p in self.polygons: p.use_smooth = False
++
++
++class _Materials(list):
++    def clear(self): del self[:]
++
++
++class _Socket:
++    def __init__(self, value): self.default_value = value
++
++
++class _Inputs(dict):
++    def __getitem__(self, key):
++        if isinstance(key, int):
++            key = "Base Color" if key == 0 else "input%d" % key
++        if key not in self:
++            self[key] = _Socket((0.8, 0.8, 0.8, 1.0) if "Color" in key else 0.0)
++        return dict.__getitem__(self, key)
++
++
++class _Node:
++    def __init__(self): self.inputs = _Inputs()
++
++
++class _NodeTree:
++    def __init__(self):
++        self.nodes = {"Principled BSDF": _Node()}
++
++
++class Material:
++    def __init__(self, name):
++        self.name = name
++        self.diffuse_color = (0.8, 0.8, 0.8, 1.0)
++        self.use_nodes = False
++        self.node_tree = _NodeTree()
++
++    def color(self):
++        socket = self.node_tree.nodes["Principled BSDF"].inputs.get("Base Color")
++        return tuple(socket.default_value if socket else self.diffuse_color)
++
++
++class _Modifiers(list):
++    def new(self, name, type):
++        _warn("modifiers are not applied by scripts (%s); add them in Whisk3D after the import" % type)
++        m = _types.SimpleNamespace(name=name, type=type)
++        self.append(m)
++        return m
++
++
++class Object:
++    def __init__(self, name, data=None):
++        self.name = name
++        self.data = data
++        self.parent = None
++        self._location = Vector((0, 0, 0))
++        self._rotation = Euler((0, 0, 0))
++        self._scale = Vector((1, 1, 1))
++        self.modifiers = _Modifiers()
++        self.hide_viewport = False
++        self.hide_select = False
++        self._selected = False
++
++    location = property(lambda s: s._location, lambda s, v: setattr(s, "_location", Vector(v)))
++    rotation_euler = property(lambda s: s._rotation, lambda s, v: setattr(s, "_rotation", Euler(v)))
++    scale = property(lambda s: s._scale, lambda s, v: setattr(s, "_scale", Vector(v)))
++
++    @property
++    def type(self): return "MESH" if isinstance(self.data, Mesh) else "EMPTY"
++
++    @property
++    def matrix_world(self):
++        m = (Matrix.Translation(self.location) @ self.rotation_euler.to_matrix()
++             @ Matrix.Diagonal(self.scale))
++        return self.parent.matrix_world @ m if self.parent else m
++
++    def select_set(self, state): self._selected = bool(state)
++    def select_get(self): return self._selected
++
++    def copy(self):
++        o = data.objects.new(self.name, self.data)
++        o.location, o.rotation_euler, o.scale = self.location, self.rotation_euler, self.scale
++        o.parent = self.parent
++        return o
++
++    def keyframe_insert(self, *a, **k):
++        _warn("animation is not imported")
++
++
++class Collection:
++    def __init__(self, name):
++        self.name = name
++        self.objects = _Collection()
++        self.children = _Collection()
++
++
++def _scene_objects():
++    seen, todo, out = set(), [context.scene.collection], []
++    while todo:
++        c = todo.pop(0)
++        if id(c) in seen:
++            continue
++        seen.add(id(c))
++        for o in c.objects:
++            if o not in out:
++                out.append(o)
++        todo.extend(c.children)
++    return out
++
++
++class _Context:
++    def __init__(self):
++        root = Collection("Scene Collection")
++        self.scene = _types.SimpleNamespace(collection=root, name="Scene",
++                                           cursor=_types.SimpleNamespace(location=Vector((0, 0, 0))),
++                                           frame_start=1, frame_end=250, frame_current=1)
++        self.collection = root
++        self.view_layer = _types.SimpleNamespace(objects=_types.SimpleNamespace(active=None), update=lambda: None)
++        self.scene.objects = _SceneObjects()
++
++    @property
++    def active_object(self): return self.view_layer.objects.active
++    object = active_object
++
++    @property
++    def selected_objects(self): return [o for o in _scene_objects() if o.select_get()]
++
++
++class _SceneObjects:
++    def __iter__(self): return iter(_scene_objects())
++    def __len__(self): return len(_scene_objects())
++    def __getitem__(self, k):
++        items = _scene_objects()
++        return next(o for o in items if o.name == k) if isinstance(k, str) else items[k]
++
++
++# ---------------------------------------------------------------- primitives
++
++def _add(name, verts, faces, location=None, rotation=None, scale=None, edges=(), **ignored):
++    mesh = data.meshes.new(name)
++    mesh.from_pydata(verts, edges, faces)
++    obj = data.objects.new(name, mesh)
++    obj.location = location if location is not None else context.scene.cursor.location
++    if rotation is not None: obj.rotation_euler = rotation
++    if scale is not None: obj.scale = scale
++    context.collection.objects.link(obj)
++    for o in _scene_objects(): o.select_set(False)
++    obj.select_set(True)
++    context.view_layer.objects.active = obj
++    return {"FINISHED"}
++
++
++def _ring(n, radius, z):
++    return [(radius * math.cos(2 * math.pi * i / n), radius * math.sin(2 * math.pi * i / n), z) for i in range(n)]
++
++
++def _cube(size=2.0, **kw):
++    h = size / 2.0
++    v = [(x, y, z) for x in (-h, h) for y in (-h, h) for z in (-h, h)]
++    f = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
++    return _add("Cube", v, f, **kw)
++
++
++def _plane(size=2.0, **kw):
++    h = size / 2.0
++    return _add("Plane", [(-h, -h, 0), (h, -h, 0), (h, h, 0), (-h, h, 0)], [(0, 1, 2, 3)], **kw)
++
++
++def _circle(vertices=32, radius=1.0, fill_type="NOTHING", **kw):
++    v = _ring(vertices, radius, 0.0)
++    if fill_type == "NOTHING":
++        return _add("Circle", v, [], edges=[(i, (i + 1) % vertices) for i in range(vertices)], **kw)
++    return _add("Circle", v, [tuple(range(vertices))], **kw)
++
++
++def _cone(vertices=32, radius1=1.0, radius2=0.0, depth=2.0, end_fill_type="NGON", name="Cone", **kw):
++    n, h = vertices, depth / 2.0
++    v, f = [], []
++    bottom = list(range(n)) if radius1 > 0 else []
++    v += _ring(n, radius1, -h) if radius1 > 0 else [(0, 0, -h)]
++    top_start = len(v)
++    v += _ring(n, radius2, h) if radius2 > 0 else [(0, 0, h)]
++    for i in range(n):
++        j = (i + 1) % n
++        a, b = (i, j) if radius1 > 0 else (0, 0)
++        c, d = (top_start + j, top_start + i) if radius2 > 0 else (top_start, top_start)
++        face = []
++        for k in (a, b, c, d):
++            if k not in face: face.append(k)
++        f.append(tuple(face))
++    if end_fill_type != "NOTHING":
++        if bottom: f.append(tuple(reversed(bottom)))
++        if radius2 > 0: f.append(tuple(range(top_start, top_start + n)))
++    return _add(name, v, f, **kw)
++
++
++def _cylinder(vertices=32, radius=1.0, depth=2.0, **kw):
++    return _cone(vertices=vertices, radius1=radius, radius2=radius, depth=depth, name="Cylinder", **kw)
++
++
++def _uv_sphere(segments=32, ring_count=16, radius=1.0, **kw):
++    n, r = segments, ring_count
++    v = [(0, 0, -radius)]
++    for k in range(1, r):
++        lat = math.pi * k / r - math.pi / 2
++        v += _ring(n, radius * math.cos(lat), radius * math.sin(lat))
++    v.append((0, 0, radius))
++    at = lambda k, i: 1 + (k - 1) * n + i % n
++    f = [(0, at(1, i + 1), at(1, i)) for i in range(n)]
++    for k in range(1, r - 1):
++        f += [(at(k, i), at(k, i + 1), at(k + 1, i + 1), at(k + 1, i)) for i in range(n)]
++    f += [(at(r - 1, i), at(r - 1, i + 1), len(v) - 1) for i in range(n)]
++    return _add("Sphere", v, f, **kw)
++
++
++def _ico_sphere(subdivisions=2, radius=1.0, **kw):
++    t = (1 + 5 ** 0.5) / 2
++    v = [Vector(p).normalized() for p in
++         [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t),
++          (0, -1, -t), (0, 1, -t), (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]]
++    f = [(0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2),
++         (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5),
++         (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1)]
++    for _ in range(max(0, min(subdivisions, 7) - 1)):
++        cache, out = {}, []
++
++        def mid(a, b):
++            key = (min(a, b), max(a, b))
++            if key not in cache:
++                cache[key] = len(v)
++                v.append((v[a] + v[b]).normalized())
++            return cache[key]
++
++        for a, b, c in f:
++            ab, bc, ca = mid(a, b), mid(b, c), mid(c, a)
++            out += [(a, ab, ca), (b, bc, ab), (c, ca, bc), (ab, bc, ca)]
++        f = out
++    return _add("Icosphere", [p * radius for p in v], f, **kw)
++
++
++def _torus(major_segments=48, minor_segments=12, major_radius=1.0, minor_radius=0.25, **kw):
++    M, m = major_segments, minor_segments
++    v = []
++    for i in range(M):
++        a = 2 * math.pi * i / M
++        for j in range(m):
++            b = 2 * math.pi * j / m
++            d = major_radius + minor_radius * math.cos(b)
++            v.append((d * math.cos(a), d * math.sin(a), minor_radius * math.sin(b)))
++    at = lambda i, j: (i % M) * m + j % m
++    f = [(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)) for i in range(M) for j in range(m)]
++    return _add("Torus", v, f, **kw)
++
++
++# ---------------------------------------------------------------- operators
++
++def _select_all(action="TOGGLE"):
++    objs = _scene_objects()
++    if action == "TOGGLE":
++        action = "DESELECT" if any(o.select_get() for o in objs) else "SELECT"
++    for o in objs:
++        o.select_set(not o.select_get() if action == "INVERT" else action == "SELECT")
++    return {"FINISHED"}
++
++
++def _delete(**kw):
++    for o in context.selected_objects:
++        data.objects.remove(o)
++    return {"FINISHED"}
++
++
++def _shade(smooth):
++    def op(**kw):
++        for o in context.selected_objects:
++            if o.type == "MESH":
++                o.data.shade_smooth() if smooth else o.data.shade_flat()
++        return {"FINISHED"}
++    return op
++
++
++def _mode_set(mode="OBJECT", **kw):
++    if mode != "OBJECT":
++        _warn("Edit Mode operators are not available in scripts")
++    return {"FINISHED"}
++
++
++def _build():
++    global data, context, ops
++    context = _Context()
++    data = _Guard(_path="bpy.data", objects=_Collection(Object), meshes=_Collection(Mesh),
++                  materials=_Collection(Material), collections=_Collection(Collection))
++    ops = _Guard(_path="bpy.ops", mesh=_Guard(
++        _path="bpy.ops.mesh", primitive_cube_add=_cube, primitive_plane_add=_plane,
++        primitive_circle_add=_circle, primitive_cone_add=_cone, primitive_cylinder_add=_cylinder,
++        primitive_uv_sphere_add=_uv_sphere, primitive_ico_sphere_add=_ico_sphere,
++        primitive_torus_add=_torus), object=_Guard(
++        _path="bpy.ops.object", select_all=_select_all, delete=_delete, mode_set=_mode_set,
++        shade_smooth=_shade(True), shade_flat=_shade(False)))
++
++
++def _reset():
++    _warned.clear()
++    _build()
++
++
++# add-on style scripts: registering does nothing, so their helper functions still run
++class _Base:
++    pass
++
++
++types = _Guard(_path="bpy.types", Operator=_Base, Panel=_Base, PropertyGroup=_Base, Menu=_Base,
++               Object=Object, Mesh=Mesh, Material=Material, Collection=Collection)
++utils = _Guard(_path="bpy.utils",
++               register_class=lambda c: _warn("add-on panels/operators are not shown; call your function directly"),
++               unregister_class=lambda c: None)
++app = _Guard(_path="bpy.app", version=(4, 0, 0), version_string="4.0.0 (Whisk3D)")
++
++_build()
+--- /dev/null
++++ b/res/python/mathutils.py
+@@ -0,0 +1,108 @@
++"""Small subset of Blender's mathutils, enough for model-generating scripts."""
++import math
++
++
++class Vector:
++    def __init__(self, seq=(0.0, 0.0, 0.0)):
++        self._v = [float(a) for a in seq]
++
++    def __len__(self): return len(self._v)
++    def __iter__(self): return iter(self._v)
++    def __getitem__(self, i): return self._v[i]
++    def __setitem__(self, i, a): self._v[i] = [float(x) for x in a] if isinstance(i, slice) else float(a)
++    def __repr__(self): return "Vector(%r)" % (tuple(self._v),)
++    def __eq__(self, o):
++        try: return list(self._v) == [float(a) for a in o]
++        except TypeError: return NotImplemented
++    __hash__ = None
++
++    def _zip(self, o, f): return Vector([f(a, b) for a, b in zip(self._v, o)])
++    def __add__(self, o): return self._zip(o, lambda a, b: a + b)
++    __radd__ = __add__
++    def __sub__(self, o): return self._zip(o, lambda a, b: a - b)
++    def __rsub__(self, o): return self._zip(o, lambda a, b: b - a)
++    def __mul__(self, o):
++        if isinstance(o, (int, float)): return Vector([a * o for a in self._v])
++        return self._zip(o, lambda a, b: a * b)
++    __rmul__ = __mul__
++    def __truediv__(self, s): return Vector([a / s for a in self._v])
++    def __neg__(self): return self * -1.0
++    def __matmul__(self, o): return self.dot(o)
++
++    def _axis(i):
++        return property(lambda s: s._v[i], lambda s, a: s._v.__setitem__(i, float(a)))
++    x, y, z = _axis(0), _axis(1), _axis(2)
++
++    def dot(self, o): return sum(a * b for a, b in zip(self._v, o))
++    def cross(self, o):
++        a, b = self._v, list(o)
++        return Vector((a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]))
++    @property
++    def length(self): return math.sqrt(self.dot(self))
++    def normalized(self):
++        n = self.length
++        return self / n if n > 1e-12 else Vector([0.0] * len(self))
++    def normalize(self): self._v = self.normalized()._v
++    def copy(self): return Vector(self._v)
++    def lerp(self, o, t): return self + (Vector(o) - self) * t
++
++
++class Euler(Vector):
++    def __init__(self, seq=(0.0, 0.0, 0.0), order="XYZ"):
++        Vector.__init__(self, seq)
++        self.order = order
++
++    def to_matrix(self):
++        return (Matrix.Rotation(self.z, 4, "Z") @ Matrix.Rotation(self.y, 4, "Y")
++                @ Matrix.Rotation(self.x, 4, "X"))
++
++
++class Matrix:
++    """4x4, row major."""
++    def __init__(self, rows=None):
++        self.m = [list(map(float, r)) for r in rows] if rows else [[float(i == j) for j in range(4)] for i in range(4)]
++        for r in self.m:
++            r.extend([0.0] * (4 - len(r)))
++        while len(self.m) < 4:
++            self.m.append([float(len(self.m) == j) for j in range(4)])
++
++    @staticmethod
++    def Identity(size=4): return Matrix()
++    @staticmethod
++    def Translation(v):
++        m = Matrix()
++        for i in range(3): m.m[i][3] = float(v[i])
++        return m
++    @staticmethod
++    def Diagonal(v):
++        m = Matrix()
++        for i, a in enumerate(v): m.m[i][i] = float(a)
++        return m
++    @staticmethod
++    def Scale(factor, size=4, axis=None):
++        if axis is None: return Matrix.Diagonal((factor, factor, factor))
++        n = Vector(axis).normalized()
++        return Matrix([[(i == j) + (factor - 1) * n[i] * n[j] for j in range(3)] for i in range(3)])
++    @staticmethod
++    def Rotation(angle, size=4, axis="Z"):
++        if isinstance(axis, str):
++            axis = {"X": (1, 0, 0), "Y": (0, 1, 0), "Z": (0, 0, 1)}[axis.upper()]
++        x, y, z = Vector(axis).normalized()
++        c, s, t = math.cos(angle), math.sin(angle), 1 - math.cos(angle)
++        return Matrix([[t*x*x + c, t*x*y - s*z, t*x*z + s*y],
++                       [t*x*y + s*z, t*y*y + c, t*y*z - s*x],
++                       [t*x*z - s*y, t*y*z + s*x, t*z*z + c]])
++
++    def __getitem__(self, i): return self.m[i]
++    def __matmul__(self, o):
++        if isinstance(o, Matrix):
++            return Matrix([[sum(self.m[i][k] * o.m[k][j] for k in range(4)) for j in range(4)] for i in range(4)])
++        p = list(o)
++        n = len(p)
++        p = p[:3] + [1.0]
++        r = [sum(self.m[i][k] * p[k] for k in range(4)) for i in range(4)]
++        return Vector(r[:n])
++
++    def determinant(self):
++        a, b, c = self.m[0][:3], self.m[1][:3], self.m[2][:3]
++        return (a[0]*(b[1]*c[2]-b[2]*c[1]) - a[1]*(b[0]*c[2]-b[2]*c[0]) + a[2]*(b[0]*c[1]-b[1]*c[0]))
+--- /dev/null
++++ b/res/python/w3d_run.py
+@@ -0,0 +1,127 @@
++"""Runs a Blender-style script and writes the scene it built as OBJ + MTL.
++
++Android calls run(); desktop runs:  python3 w3d_run.py script.py out.obj
++The first line of the report is OK or ERROR.
++"""
++import io
++import os
++import sys
++import time
++import traceback
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++if HERE not in sys.path:
++    sys.path.insert(0, HERE)
++
++import bpy
++from mathutils import Vector
++
++TIME_LIMIT = 60.0
++MAX_VERTICES = 60000  # per object (the editor draws with 16 bit indices)
++
++
++def _normal(points):
++    n = Vector((0, 0, 0))
++    for i, a in enumerate(points):
++        b = points[(i + 1) % len(points)]
++        n += Vector(((a[1]-b[1])*(a[2]+b[2]), (a[2]-b[2])*(a[0]+b[0]), (a[0]-b[0])*(a[1]+b[1])))
++    return n.normalized()
++
++
++def export(path):
++    mtl = os.path.splitext(path)[0] + ".mtl"
++    lines = ["mtllib " + os.path.basename(mtl)]
++    materials, count, v_total, n_total = {}, 0, 0, 0
++    for obj in bpy._scene_objects():
++        if obj.type != "MESH" or not obj.data.polygons:
++            continue
++        mesh, matrix = obj.data, obj.matrix_world
++        flip = matrix.determinant() < 0
++        points = []
++        for v in mesh.vertices:
++            p = matrix @ v.co
++            points.append((p[0], p[2], -p[1]))  # Blender is Z up, Whisk3D is Y up
++        faces = []
++        for p in mesh.polygons:
++            ids = list(p.vertices)
++            if flip:
++                ids.reverse()
++            if len(set(ids)) >= 3:
++                faces.append((ids, p))
++        corners = sum(len(ids) for ids, p in faces)
++        if len(points) > MAX_VERTICES or corners > MAX_VERTICES * 2:
++            raise ValueError("'%s' is too big for the editor (%d vertices)" % (obj.name, len(points)))
++        normals = [_normal([points[i] for i in ids]) for ids, p in faces]
++        smooth = {}
++        for (ids, p), n in zip(faces, normals):
++            if p.use_smooth:
++                for i in ids:
++                    smooth[i] = smooth.get(i, Vector((0, 0, 0))) + n
++        lines.append("o " + obj.name.replace(" ", "_"))
++        lines += ["v %.6f %.6f %.6f" % q for q in points]
++        current, written = None, {}
++        for (ids, p), flat in zip(faces, normals):
++            slot = mesh.materials[p.material_index] if 0 <= p.material_index < len(mesh.materials) else None
++            name = slot.name.replace(" ", "_") if slot else "Material"
++            materials[name] = slot.color() if slot else (0.8, 0.8, 0.8, 1.0)
++            if name != current:
++                lines.append("usemtl " + name)
++                current = name
++            refs = []
++            for i in ids:
++                key = ("s", i) if p.use_smooth else ("f", id(p))
++                if key not in written:
++                    n = smooth[i].normalized() if p.use_smooth else flat
++                    lines.append("vn %.5f %.5f %.5f" % tuple(n))
++                    n_total += 1
++                    written[key] = n_total
++                refs.append("%d//%d" % (v_total + i + 1, written[key]))
++            lines.append("f " + " ".join(refs))
++        v_total += len(points)
++        count += 1
++    with open(path, "w") as f:
++        f.write("\n".join(lines) + "\n")
++    with open(mtl, "w") as f:
++        for name, c in materials.items():
++            f.write("newmtl %s\nKd %.4f %.4f %.4f\n" % (name, c[0], c[1], c[2]))
++    return count
++
++
++def run(script, out):
++    log = io.StringIO()
++    old_out, old_err = sys.stdout, sys.stderr
++    sys.stdout = sys.stderr = log
++    deadline = time.time() + TIME_LIMIT
++
++    def watch(frame, event, arg):
++        if time.time() > deadline:
++            raise TimeoutError("the script ran for more than %d seconds" % TIME_LIMIT)
++        return watch
++
++    try:
++        bpy._reset()
++        with open(script, encoding="utf-8-sig") as f:
++            code = compile(f.read(), os.path.basename(script), "exec")
++        sys.settrace(watch)
++        try:
++            exec(code, {"__name__": "__main__", "__file__": script})
++        finally:
++            sys.settrace(None)
++        n = export(out)
++        status = "OK %d object(s)" % n if n else "ERROR: the script finished but created no mesh with faces"
++    except BaseException as e:  # (also sys.exit inside a script)
++        line = ""
++        for frame in traceback.extract_tb(e.__traceback__):
++            if frame.filename == os.path.basename(script):
++                line = " (line %d)" % frame.lineno
++        status = "ERROR: %s: %s%s" % (type(e).__name__, e, line)
++    finally:
++        sys.stdout, sys.stderr = old_out, old_err
++    return status + "\n" + log.getvalue()
++
++
++if __name__ == "__main__":
++    report = run(sys.argv[1], sys.argv[2])
++    with open(sys.argv[2] + ".log", "w") as f:
++        f.write(report)
++    print(report)
+--- /dev/null
++++ b/tools/tests/bpy_test.py
+@@ -0,0 +1,81 @@
++"""Tests for res/python. Run from the repo root:  python3 tools/tests/bpy_test.py"""
++import os
++import sys
++import tempfile
++
++sys.dont_write_bytecode = True
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "res", "python"))
++import w3d_run  # noqa: E402
++
++tmp = tempfile.mkdtemp()
++
++
++def run(code):
++    script, out = os.path.join(tmp, "s.py"), os.path.join(tmp, "o.obj")
++    with open(script, "w") as f:
++        f.write(code)
++    report = w3d_run.run(script, out)
++    return report, (open(out).read() if report.startswith("OK") else "")
++
++
++def volumes(obj):
++    """signed volume and watertightness of each object in an OBJ"""
++    verts, result = [], []
++    for line in obj.splitlines():
++        p = line.split()
++        if p[0] == "o":
++            result.append([0.0, {}])
++        elif p[0] == "v":
++            verts.append([float(a) for a in p[1:]])
++        elif p[0] == "f":
++            ids = [int(a.split("/")[0]) - 1 for a in p[1:]]
++            for i, a in enumerate(ids):
++                key = (a, ids[(i + 1) % len(ids)])
++                result[-1][1][key] = result[-1][1].get(key, 0) + 1
++            a = verts[ids[0]]
++            for i in range(1, len(ids) - 1):
++                b, c = verts[ids[i]], verts[ids[i + 1]]
++                result[-1][0] += (a[0]*(b[1]*c[2]-b[2]*c[1]) + a[1]*(b[2]*c[0]-b[0]*c[2])
++                                  + a[2]*(b[0]*c[1]-b[1]*c[0])) / 6
++    return [(v, all(n == 1 and (b, a) in e for (a, b), n in e.items())) for v, e in result]
++
++
++# every primitive is closed and faces outwards
++for op in ["cube", "cylinder", "cone", "uv_sphere", "ico_sphere", "torus"]:
++    report, obj = run("import bpy\nbpy.ops.mesh.primitive_%s_add(location=(1,2,3))\n" % op)
++    assert report.startswith("OK 1"), (op, report)
++    (volume, closed), = volumes(obj)
++    assert closed and volume > 0, (op, volume, closed)
++
++# data API, materials, mathutils, Z-up to Y-up, mirrored scale, bmesh
++report, obj = run('''
++import bpy, bmesh, math, random
++from mathutils import Vector, Matrix
++bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.delete()
++mesh = bpy.data.meshes.new("tri")
++mesh.from_pydata([(0,0,0),(1,0,0),(0,0,1)], [], [(0,1,2)])
++o = bpy.data.objects.new("My Tri", mesh); bpy.context.collection.objects.link(o)
++m = bpy.data.materials.new("Red"); m.use_nodes = True
++m.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (1,0,0,1)
++mesh.materials.append(m)
++bm = bmesh.new()
++v = [bm.verts.new(Vector((x, y, 0))) for x, y in ((0,0),(1,0),(1,1))]
++bm.faces.new(v)
++mb = bpy.data.meshes.new("b"); bm.to_mesh(mb); bm.free()
++b = bpy.data.objects.new("B", mb); bpy.context.scene.collection.objects.link(b)
++bpy.ops.mesh.primitive_cube_add(size=1); bpy.context.object.scale = (-1, 1, 1)
++print("hello", len(bpy.data.objects))
++''')
++assert report.startswith("OK 3"), report
++assert "hello 3" in report
++assert "o My_Tri" in obj and "v 0.000000 1.000000 -0.000000" in obj and "usemtl Red" in obj
++assert volumes(obj)[2][0] > 0
++
++report, _ = run("import bpy\nbpy.ops.mesh.subdivide()\n")
++assert report.startswith("ERROR") and "bpy.ops.mesh.subdivide" in report and "line 2" in report, report
++report, _ = run("def f(:\n")
++assert report.startswith("ERROR: SyntaxError"), report
++w3d_run.TIME_LIMIT = 0.2
++report, _ = run("while True:\n    pass\n")
++assert "TimeoutError" in report, report
++print("all bpy tests passed")
+--- /dev/null
 +++ b/tools/tests/simple_modifiers_test.cpp
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,159 @@
 +// Standalone tests for edit/SimpleModifiers. No SDL or OpenGL needed. From the repo root:
 +//   g++ -std=c++03 -Ilibs/Whisk3DCore tools/tests/simple_modifiers_test.cpp
 +//       libs/Whisk3DCore/edit/SimpleModifiers.cpp libs/Whisk3DCore/math/Vector3.cpp -o /tmp/smt && /tmp/smt
@@ -1140,6 +2958,23 @@
 +        const float v = Volume(m);
 +        SmoothOptions o; o.iterations = 0; SmoothPoly(m, o); CHECK(Volume(m) == v);
 +        o.iterations = 3; SmoothPoly(m, o); CHECK(Volume(m) < v && Volume(m) > 0);
++    }
++    for (int seg = 1; seg <= 3; seg++) { // bevel: a cube (3 edges per corner) and a cylinder (rims)
++        for (int sides = 4; sides <= 32; sides += 28) {
++            PolyMesh m = Cylinder(sides, true); const float v = Volume(m);
++            BevelModOptions o; o.width = 0.1f; o.segments = (float)seg;
++            if (sides == 32) o.angle = 30.0f;
++            BevelPoly(m, o);
++            CHECK(Watertight(m) && Aligned(m));
++            CHECK(Volume(m) < v && Volume(m) > v * 0.7f);
++            if (sides == 4) CHECK(m.F.size() == 6u + 12u*seg + 8u);
++            if (sides == 32) CHECK(m.F.size() == 34u + 64u*seg);
++        }
++    }
++    { // bevel: width 0 and an open rim are left alone
++        PolyMesh m = Cylinder(n, true); BevelModOptions o; BevelPoly(m, o); CHECK(m.F.size() == n + 2u);
++        PolyMesh cup = Cylinder(n, false); o.width = 0.1f; BevelPoly(cup, o);
++        CHECK(Aligned(cup) && cup.F.size() == 2u*n + 1u);
 +    }
 +    printf(failures ? "%d FAILED\n" : "all tests passed\n", failures);
 +    return failures ? 1 : 0;

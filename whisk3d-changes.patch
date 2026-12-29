@@ -1,6 +1,9 @@
+diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
+new file mode 100644
+index 0000000..a146578
 --- /dev/null
 +++ b/docs/HANDOFF.md
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,161 @@
 +# Handoff: modifiers, Delete Faces thickness, Python scripts, torus, selectable
 +
 +## How the app works
@@ -123,9 +126,50 @@
 +  AddressSanitizer), the torus generator code in a stand-in harness, syntax check with stub headers
 +  (only message: a stub artifact in `W3dPython.cpp`).
 +- Not done: compile, link, APK build, Chaquopy on a device, any UI on screen, save / reload.
++
++## Third update (on top of the second)
++
++Requested: collections in the outliner, bevel modifier limit methods, Blender-style N panel with edge
++bevel weight, Shade Smooth / Auto Smooth in Object Mode.
++
++### Already in the app (not rebuilt)
++Add > Collection, renaming in the outliner (F2 / double click / Rename), dragging an object onto the
++middle of a collection row, Edit Mode Shade Smooth/Flat, Mark Sharp, Ctrl+B bevel with its own card.
++
++### Added
++| Feature | Where | Code |
++|---|---|---|
++| New Collection (moves the selection into it, then renames) | outliner object menu / long press | `OutlinerResources.cpp` (`OBJ_NEW_COLLECTION`) |
++| Bevel modifier Limit Method: Angle (default), None, Weight | modifier card | `SimpleModifiers.{h,cpp}` (`limit`, BevelEdge `w`), `PropsMeshModifiers.cpp`, `PolyMesh::Eweight` |
++| Edge bevel weight 0..1 | Edit Mode: Edge > Bevel Weight (N), or N key | `Mesh::bevelWeights`, `BuildPolyMesh`, `RedoMeshPanel` mode `EdgeItem` |
++| Shade Smooth / Flat / Auto Smooth (30 degrees) | Object menu, ids 900-902 | `Mesh::ShadeObject` |
++
++`bevelWeights` is keyed by edge position like `sharpEdges`. It is saved per object in the scene JSON
++(`"bevelWeights"`, hex) and follows vertex moves, duplicate and undo.
++
++### Limits / next steps
++- The Weight (and None) limit still skips edges that end nowhere: weight a closed loop or at least two
++  connected edges at each end. A single edge or open chain is not beveled.
++- Weights are NOT carried through extrude, subdivide, loop cut, join, separate or Delete Faces
++  thickness, and modifiers before Bevel that add geometry (Mirror, Array...) lose them on new parts.
++- The N card holds only Bevel Weight (no crease, no transform fields) and closes like the other cards.
++  Weighted edges have no viewport color.
++- Auto Smooth has a fixed 30 degree angle, is a one-time action (it adds sharp marks, not a live
++  setting) and makes one undo step per selected object.
++- New Collection takes several undo steps. New labels have no translations.
++
++### Tested / not tested (third update)
++- Passed: `tools/tests/simple_modifiers_test.cpp`, including new Weight and None cases.
++- Syntax check of the changed `.cpp` files with stub headers, compared with the second update: no new
++  kind of error. This is weak: many errors exist on both sides because headers are stubbed.
++- Not done: compile, link, APK build, any UI on screen, save / reload, undo.
++
++The patch is still ONE patch against the original source (first + second + third update).
+diff --git a/libs/Whisk3DCore/edit/MeshEdit.cpp b/libs/Whisk3DCore/edit/MeshEdit.cpp
+index 2bf5270..56cac94 100644
 --- a/libs/Whisk3DCore/edit/MeshEdit.cpp
 +++ b/libs/Whisk3DCore/edit/MeshEdit.cpp
-@@ -161,7 +161,7 @@
+@@ -161,7 +161,7 @@ static void SelRepByMode(const EditMesh* e, int mode, int nV, std::vector<char>&
  // QUE borrar; la SELECCION se lee del MODO ACTUAL (EditSelectMode). Borrar caras
  // se lleva sus aristas y vertices sin uso. Borrar vertices o aristas puede dejar
  // bordes sueltos. Compacta la geometria de render y conserva sus capas.
@@ -134,7 +178,7 @@
      EnsureEdit();
      if (!edit || !vertex) return;
      EditMesh* e = edit;
-@@ -215,6 +215,14 @@
+@@ -215,6 +215,14 @@ void Mesh::DeleteSelectionEdit(int deleteType, bool noRests) {
      if (deleteType == SelFace && std::find(ofF.begin(), ofF.end(), 1) == ofF.end()) return;
      UninstantiateData(W3DMD_ALL);  // La selección ya está resuelta. Copiar antes de modificar la geometría compartida.
      UndoCaptureMeshGeo(this);
@@ -149,7 +193,88 @@
  
      // ---- 2) aristas cubiertas por una cara VIVA (no se vuelven sueltas) ----
      std::set<std::pair<int,int> > live;
-@@ -4832,6 +4840,11 @@
+@@ -3365,6 +3373,65 @@ bool Mesh::ShadeEdit(bool smooth) {
+     return true;
+ }
+ 
++float Mesh::BevelWeightSelected() {
++    EnsureEdit();
++    if (!edit || !vertex) return -1.0f;
++    std::vector<int> sel; CollectEdgesSel(edit, sel);
++    float sum = 0.0f; int n = 0;
++    for (size_t i = 0; i < sel.size(); ++i) {
++        std::string key;
++        if (!EditEdgeKey(this, edit, sel[i], key)) continue;
++        std::map<std::string, float>::const_iterator it = bevelWeights.find(key);
++        if (it != bevelWeights.end()) sum += it->second;
++        n++;
++    }
++    return n ? sum / n : -1.0f;
++}
++
++void Mesh::SetBevelWeightSelected(float w) {
++    EnsureEdit();
++    if (!edit || !vertex) return;
++    std::vector<int> sel; CollectEdgesSel(edit, sel);
++    for (size_t i = 0; i < sel.size(); ++i) {
++        std::string key;
++        if (!EditEdgeKey(this, edit, sel[i], key)) continue;
++        if (w > 0.0f) bevelWeights[key] = w > 1.0f ? 1.0f : w; else bevelWeights.erase(key);
++    }
++}
++
++void Mesh::ShadeObject(int mode) {
++    EnsureEdit();
++    if (!edit || !vertex || vertexSize <= 0 || faces3d.empty()) return;
++    UndoCaptureMeshGeo(this);
++    meshSmooth = mode != 0;
++    for (size_t f = 0; f < faces3d.size(); f++) faces3d[f].smooth = mode != 0 ? 1 : 0;
++    if (mode == 2) {
++        std::map<std::string, Vector3> first;   // edge -> normal of its first face
++        for (size_t f = 0; f < faces3d.size(); f++) {
++            const std::vector<int>& r = faces3d[f].idx;
++            Vector3 n(0, 0, 0);
++            for (size_t c = 0; c < r.size(); c++) {
++                const GLfloat* a = &vertex[r[c]*3];
++                const GLfloat* b = &vertex[r[(c+1) % r.size()]*3];
++                n.x += (a[1]-b[1])*(a[2]+b[2]); n.y += (a[2]-b[2])*(a[0]+b[0]); n.z += (a[0]-b[0])*(a[1]+b[1]);
++            }
++            const float len = sqrtf(n.x*n.x + n.y*n.y + n.z*n.z);
++            if (!(len > 0.0f)) continue;
++            n.x /= len; n.y /= len; n.z /= len;
++            for (size_t c = 0; c < r.size(); c++) {
++                const std::string key = SharpEdgeKey(&vertex[r[c]*3], &vertex[r[(c+1) % r.size()]*3]);
++                std::map<std::string, Vector3>::iterator it = first.find(key);
++                if (it == first.end()) first.insert(std::make_pair(key, n));
++                else if (n.x*it->second.x + n.y*it->second.y + n.z*it->second.z < 0.8660254f) sharpEdges.insert(key);
++            }
++        }
++    }
++    std::vector<char> all(faces3d.size(), 1);
++    if (g_w3dLockNormals) GenerateRender(false);
++    else RebuildWithEditedFaceNormals(*this, all);
++    GenerateMeshModified();
++}
++
+ // TRIANGULATE FACES (Ctrl+T, menu Face): parte en triángulos las caras seleccionadas de más de tres lados.
+ // Usa los vértices existentes y preserva UV, color y
+ // normal por corner (RebuildLayersFrom copiando del corner original). Deja la misma seleccion.
+@@ -4252,6 +4319,14 @@ void BuildPolyMesh(Mesh* m, PolyMesh& W, bool trackCorners, std::vector<int>* so
+         eset.insert(ta<tb?std::make_pair(ta,tb):std::make_pair(tb,ta)); }
+     for (std::set<std::pair<int,int> >::iterator it=eset.begin(); it!=eset.end(); ++it) W.E.push_back(*it);
+     W.Emat = 0; // las caras que genera el Screw van al primer mesh part
++    if (!m->bevelWeights.empty())
++        for (size_t f = 0; f < W.F.size(); f++)
++            for (size_t c = 0; c < W.F[f].size(); c++) {
++                const int a = W.F[f][c], b = W.F[f][(c+1) % W.F[f].size()];
++                const float pa[3] = { W.P[a].x, W.P[a].y, W.P[a].z }, pb[3] = { W.P[b].x, W.P[b].y, W.P[b].z };
++                std::map<std::string, float>::const_iterator it = m->bevelWeights.find(Mesh::SharpEdgeKey(pa, pb));
++                if (it != m->bevelWeights.end()) W.Eweight[std::make_pair(a < b ? a : b, a < b ? b : a)] = it->second;
++            }
+ }
+ 
+ // The child quads use the source corner, the next edge midpoint, the
+@@ -4832,6 +4907,11 @@ static bool ModifierGeneratesMesh(const Modifier* md, bool inEdit) {
      if (md->type == ModifierType::CullingTri) return false; // PVS: override de INDICES en el render, no gen (W3dPVSSync)
      if (md->type == ModifierType::Curve && (!md->target || md->target->getType() != ObjectType::curve)) return false;
      if (md->type == ModifierType::Displace && (W3dDisplaceTexturePath(*md).empty() || md->displace.strength == 0.0f)) return false;
@@ -161,7 +286,7 @@
      if (!md->showViewport) return false;                    // OFF -> NUNCA se calcula
      if (inEdit && !md->showEdit) return false;              // OFF -> se saltea SOLO en Edit Mode
      return true;
-@@ -4917,6 +4930,16 @@
+@@ -4917,6 +4997,16 @@ static bool Mesh_ApplyStack(Mesh* m, bool render, PolyMesh& W, bool& outSmooth,
              // (SubdivideLevel), asi que una malla plana sigue facetada y una suave sigue suave.
          } else if (mod->type == ModifierType::Displace) {
              DisplacePoly(W, *mod);
@@ -178,7 +303,7 @@
          } else if (mod->type == ModifierType::Wireframe) {
              W.weights.clear();
              WireframePoly(W, mod->wireframe);
-@@ -7986,6 +8009,166 @@
+@@ -7986,6 +8076,166 @@ void Mesh::SelectFacesByCenter(const std::vector<Vector3>& centers) {
      e->Recolor();
  }
  
@@ -345,6 +470,8 @@
  bool Mesh::InsetEdit(const InsetOptions& o, const std::vector<char>& selFace) {
      if (!vertex || vertexSize <= 0 || selFace.size() != faces3d.size()) return false;
      UninstantiateData(W3DMD_ALL);   // COW: la op muta la geometria (MeshData.h)
+diff --git a/libs/Whisk3DCore/edit/Modifier.h b/libs/Whisk3DCore/edit/Modifier.h
+index 70cf053..57469bd 100644
 --- a/libs/Whisk3DCore/edit/Modifier.h
 +++ b/libs/Whisk3DCore/edit/Modifier.h
 @@ -4,6 +4,7 @@
@@ -355,7 +482,7 @@
  
  class Object; // el target del Mirror puede ser CUALQUIER objeto de la escena (su world matrix define el plano)
  class Texture;
-@@ -19,7 +20,7 @@
+@@ -19,7 +20,7 @@ class Texture;
  struct ModifierType {
      // AL FINAL a proposito (los ids viejos no se mueven): CullingTri = culling de la malla
      // POR TRIANGULO, sector a sector, con datos PRECALCULADOS (PVS estilo PS1). Ver abajo.
@@ -364,7 +491,7 @@
  };
  
  struct CurveDeformOptions {
-@@ -148,6 +149,10 @@
+@@ -148,6 +149,10 @@ class Modifier {
          int decimateFaces; // conteo evaluado, solo para la interfaz
          WireframeOptions wireframe;
          DisplaceOptions displace;
@@ -375,7 +502,7 @@
          DisplaceImage displaceImage;
  
          // --- SCREW --- barre el perfil (aristas) alrededor de un eje. steps como float (PropFloat entero).
-@@ -320,6 +325,11 @@
+@@ -320,6 +325,11 @@ inline const char* ModifierTypeName(int t) {
          case ModifierType::Wireframe:          return "Wireframe";
          case ModifierType::Curve:             return "Curve";
          case ModifierType::Displace:           return "Displace";
@@ -387,9 +514,24 @@
      }
      return "Modifier";
  }
+diff --git a/libs/Whisk3DCore/edit/PolyMesh.h b/libs/Whisk3DCore/edit/PolyMesh.h
+index 225fb1f..cc35e8b 100644
+--- a/libs/Whisk3DCore/edit/PolyMesh.h
++++ b/libs/Whisk3DCore/edit/PolyMesh.h
+@@ -41,6 +41,7 @@ struct PolyMesh {
+     // Only groups used by displacement in this modifier stack.
+     typedef std::map<std::string, std::vector<float> > WeightChannels;
+     WeightChannels weights;
++    std::map<std::pair<int,int>, float> Eweight; // bevel weight per edge (P indices, low first)
+     bool hasUV;
+     PolyMesh() : Emat(0), hasUV(false) {}
+ };
+diff --git a/libs/Whisk3DCore/edit/SimpleModifiers.cpp b/libs/Whisk3DCore/edit/SimpleModifiers.cpp
+new file mode 100644
+index 0000000..0467ded
 --- /dev/null
 +++ b/libs/Whisk3DCore/edit/SimpleModifiers.cpp
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,490 @@
 +#include "edit/SimpleModifiers.h"
 +#include <map>
 +#include <set>
@@ -560,8 +702,8 @@
 +namespace {
 +struct BevelEdge {
 +    int face[2], corner[2];   // [0] holds a->b (a<b), [1] holds b->a
-+    int uses; bool wrong, on;
-+    BevelEdge() : uses(0), wrong(false), on(false) { face[0] = face[1] = corner[0] = corner[1] = 0; }
++    int uses; bool wrong, on; float w;
++    BevelEdge() : uses(0), wrong(false), on(false), w(1.0f) { face[0] = face[1] = corner[0] = corner[1] = 0; }
 +};
 +typedef std::map<std::pair<int,int>, BevelEdge> BevelEdges;
 +
@@ -603,7 +745,11 @@
 +    for (BevelEdges::iterator it = edges.begin(); it != edges.end(); ++it) {
 +        BevelEdge& e = it->second;
 +        if (e.uses != 3 || e.wrong) { border[it->first.first] = border[it->first.second] = 1; continue; }
-+        e.on = Dot3(fn[e.face[0]], fn[e.face[1]]) < limit;
++        if (o.limit == 2) {
++            std::map<std::pair<int,int>, float>::const_iterator w = m.Eweight.find(it->first);
++            e.w = w == m.Eweight.end() ? 0.0f : w->second;
++        }
++        e.on = o.limit == 1 ? true : o.limit == 2 ? e.w > 0.0f : Dot3(fn[e.face[0]], fn[e.face[1]]) < limit;
 +    }
 +    // drop edges that end nowhere
 +    for (bool again = true; again; ) {
@@ -666,7 +812,7 @@
 +            if (first == last) {                  // one face: meet both offset lines
 +                const float sine = Len(Vector3::Cross(ua, ub));
 +                const float la = Len(P[in] - P[v]), lb = Len(P[out] - P[v]);
-+                float d = o.width / (sine > 0.2f ? sine : 0.2f);
++                float d = o.width * 0.5f * (edges[Key((int)v, in)].w + edges[Key((int)v, out)].w) / (sine > 0.2f ? sine : 0.2f);
 +                const float most = 0.49f * (la < lb ? la : lb);
 +                if (d > most) d = most;
 +                q = q + (ua + ub) * d;
@@ -674,7 +820,7 @@
 +                const int inside = prev[order[first]];
 +                const Vector3 u = Norm3(P[inside] - P[v]);
 +                const float sine = Len(Vector3::Cross(u, ua));
-+                float d = o.width / (sine > 0.2f ? sine : 0.2f);
++                float d = o.width * edges[Key((int)v, in)].w / (sine > 0.2f ? sine : 0.2f);
 +                const float most = 0.49f * Len(P[inside] - P[v]);
 +                if (d > most) d = most;
 +                q = q + u * d;
@@ -876,9 +1022,12 @@
 +            if (count[v]) m.P[v] = m.P[v] + (sum[v] * (1.0f / (float)count[v]) - m.P[v]) * o.factor;
 +    }
 +}
+diff --git a/libs/Whisk3DCore/edit/SimpleModifiers.h b/libs/Whisk3DCore/edit/SimpleModifiers.h
+new file mode 100644
+index 0000000..3a06542
 --- /dev/null
 +++ b/libs/Whisk3DCore/edit/SimpleModifiers.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +#ifndef W3D_SIMPLEMODIFIERS_H
 +#define W3D_SIMPLEMODIFIERS_H
 +// Solidify, Weld, Triangulate and Smooth on a PolyMesh. Pure geometry (no Mesh, no UI),
@@ -899,7 +1048,8 @@
 +    float width;     // 0 = no change
 +    float segments;  // 1 = flat chamfer, more = rounded
 +    float angle;
-+    BevelModOptions() : width(0.0f), segments(1.0f), angle(30.0f) {}
++    int limit;       // 0 = angle, 1 = none (every edge), 2 = edge bevel weight
++    BevelModOptions() : width(0.0f), segments(1.0f), angle(30.0f), limit(0) {}
 +};
 +struct WeldOptions { float distance; WeldOptions() : distance(0.001f) {} };
 +struct SmoothOptions { float factor, iterations; SmoothOptions() : factor(0.5f), iterations(1.0f) {} };
@@ -921,9 +1071,11 @@
 +void TriangulatePoly(PolyMesh& mesh);
 +void SmoothPoly(PolyMesh& mesh, const SmoothOptions& options);
 +#endif
+diff --git a/libs/Whisk3DCore/importers/import_w3d.cpp b/libs/Whisk3DCore/importers/import_w3d.cpp
+index 410c1a1..5ae4678 100644
 --- a/libs/Whisk3DCore/importers/import_w3d.cpp
 +++ b/libs/Whisk3DCore/importers/import_w3d.cpp
-@@ -910,6 +910,7 @@
+@@ -910,6 +910,7 @@ void ApplyCommonProps(Object* obj, const std::map<std::string,std::string>& p){
      // el "ojito" del outliner: el formato de texto no lo escribia nunca, pero un .w3d
      // a mano tiene que poder ocultar un objeto (mismo idioma que el JSON v4)
      if(p.count("visible")) obj->visible = B("visible");
@@ -931,7 +1083,7 @@
      if(p.count("static")) obj->isStatic = B("static"); // GridCull: false = dinamico (se re-evalua su celda por frame)
      if(p.count("showRelationshipsLines")) obj->showRelationshipsLines = B("showRelationshipsLines");
  
-@@ -1893,6 +1894,7 @@
+@@ -1893,6 +1894,7 @@ static int SanitizeParents(std::vector<int>& parent, const char* who) {
  static void CommonJson(JVal* j, Object* o) {
      o->name = JS(j, "name", o->name);
      o->visible = JB(j, "visible", true);
@@ -939,7 +1091,7 @@
      W3dReadStrip(o, JChild(j, "strip", 4));
      o->isStatic = JB(j, "static", true); // GridCull: false = dinamico (se re-evalua su celda por frame)
      o->projectsShadow = JB(j, "castsShadow", true);   // (las sombras en tiempo real)
-@@ -2168,6 +2170,11 @@
+@@ -2168,6 +2170,11 @@ static int ModTypeInt(const std::string& t) {
      if (t == "decimate") return ModifierType::Decimate;
      if (t == "wireframe") return ModifierType::Wireframe;
      if (t == "displace") return ModifierType::Displace;
@@ -951,7 +1103,27 @@
      if (t == "boolean") return ModifierType::Boolean;
      if (t == "cullingtri") return ModifierType::CullingTri;
      if (t == "scatter") return ModifierType::Scatter;
-@@ -2240,6 +2247,22 @@
+@@ -2184,6 +2191,19 @@ static void JBools3(JVal* j, const char* k, bool* a, bool* b, bool* c) {
+ }
+ 
+ static void LoadModifiers(JVal* j, Mesh* mesh, const std::string& base) {
++    if (mesh) {
++        const std::string h = JS(j, "bevelWeights", "");
++        mesh->bevelWeights.clear();
++        for (size_t i = 0; i + 56 <= h.size(); i += 56) {
++            std::string rec;
++            for (size_t k = 0; k < 56; k += 2) {
++                const char x = h[i+k], y = h[i+k+1];
++                rec += (char)(((x <= '9' ? x - '0' : x - 'a' + 10) << 4) | (y <= '9' ? y - '0' : y - 'a' + 10));
++            }
++            float w; memcpy(&w, rec.data() + 24, 4);
++            mesh->bevelWeights[rec.substr(0, 24)] = w;
++        }
++    }
+     JVal* jm = JChild(j, "modifiers", 5);
+     if (!jm || !mesh) return;
+     for (size_t i = 0; i < jm->list.size(); i++) {
+@@ -2240,6 +2260,23 @@ static void LoadModifiers(JVal* j, Mesh* mesh, const std::string& base) {
              d.midlevel = (std::max)(0.0f, (std::min)(1.0f, JF(e, "midlevel", d.midlevel)));
              d.group = JS(e, "vertexGroup", "");
              d.invertGroup = JB(e, "invertGroup", d.invertGroup);
@@ -966,6 +1138,7 @@
 +            o.width = (std::max)(0.0f, JF(e, "width", o.width));
 +            o.segments = (std::max)(1.0f, (std::min)(12.0f, JF(e, "segments", o.segments)));
 +            o.angle = (std::max)(0.0f, (std::min)(180.0f, JF(e, "angle", o.angle)));
++            o.limit = (std::max)(0, (std::min)(2, (int)JF(e, "limit", 0.0f)));
 +        } else if (type == ModifierType::Weld) {
 +            md->weld.distance = (std::max)(0.0f, JF(e, "distance", md->weld.distance));
 +        } else if (type == ModifierType::Smooth) {
@@ -974,9 +1147,49 @@
          } else if (type == ModifierType::Wireframe) {
              WireframeOptions& w = md->wireframe;
              w.thickness = (std::max)(0.0f, JF(e, "thickness", w.thickness));
+diff --git a/libs/Whisk3DCore/objects/Mesh.cpp b/libs/Whisk3DCore/objects/Mesh.cpp
+index f29973f..325ccdc 100644
+--- a/libs/Whisk3DCore/objects/Mesh.cpp
++++ b/libs/Whisk3DCore/objects/Mesh.cpp
+@@ -3488,7 +3488,7 @@ static void W3dReanchorMarks(std::set<std::string>& edges,
+ void Mesh::ReanchorMarksPos(const GLfloat* oldPos, int nOld) {
+     if (!oldPos || !vertex) return;
+     if (nOld != vertexSize) return;            // REBUILD (otra numeracion), no un move
+-    if (sharpEdges.empty() && seamEdges.empty()) return;
++    if (sharpEdges.empty() && seamEdges.empty() && bevelWeights.empty()) return;
+     std::map<std::string, std::string> remap;    // posicion VIEJA -> NUEVA (12 bytes crudos)
+     for (int i = 0; i < nOld; i++) {
+         const char* pv = (const char*)&oldPos[i * 3];
+@@ -3502,6 +3502,15 @@ void Mesh::ReanchorMarksPos(const GLfloat* oldPos, int nOld) {
+     if (remap.empty()) return;
+     W3dReanchorMarks(sharpEdges, remap);
+     W3dReanchorMarks(seamEdges, remap);
++    std::map<std::string, float> moved;
++    for (std::map<std::string, float>::const_iterator it = bevelWeights.begin(); it != bevelWeights.end(); ++it) {
++        if (it->first.size() != 24) continue;
++        std::string a = it->first.substr(0, 12), b = it->first.substr(12, 12);
++        if (remap.count(a)) a = remap[a];
++        if (remap.count(b)) b = remap[b];
++        moved[a < b ? a + b : b + a] = it->second;
++    }
++    bevelWeights.swap(moved);
+ }
+ 
+ // ----------------------------------------------------------------------------
+@@ -3650,7 +3659,7 @@ W3dMoveVerts::W3dMoveVerts(Mesh* m) : mesh(m), closed(false) {
+     mesh->UninstantiateData(W3DMD_POS);
+     // GRATIS cuando no hay nada que re-anclar (el caso normal): ni copia el snapshot
+     if (!mesh->vertex || mesh->vertexSize <= 0) return;
+-    if (mesh->sharpEdges.empty() && mesh->seamEdges.empty()) return;
++    if (mesh->sharpEdges.empty() && mesh->seamEdges.empty() && mesh->bevelWeights.empty()) return;
+     old.assign(mesh->vertex, mesh->vertex + (size_t)mesh->vertexSize * 3);
+ }
+ 
+diff --git a/libs/Whisk3DCore/objects/Mesh.h b/libs/Whisk3DCore/objects/Mesh.h
+index 07f9526..5f27505 100644
 --- a/libs/Whisk3DCore/objects/Mesh.h
 +++ b/libs/Whisk3DCore/objects/Mesh.h
-@@ -56,7 +56,7 @@
+@@ -56,7 +56,7 @@ class EditMesh; // malla de EDICION (datos de edit mode), en EditMesh.h
  // ===================================================
  // enum class portable (idiom struct+Enum, como ObjectType)
  struct MeshType {
@@ -985,7 +1198,7 @@
      Enum v;
      MeshType(Enum e) : v(e) {}
      operator Enum() const { return v; }
-@@ -1268,7 +1268,9 @@
+@@ -1268,7 +1268,9 @@ class Mesh : public Object {
          // Reconstruye la malla de render (preserva UV/normales) e invalida el edit.
          // noRests = true: lo que SOLO usaban las caras borradas (sus aristas y sus vertices) se va con ellas, no queda
          // como lineas ni puntos sueltos. Lo usa Separar (P): el pedazo se va entero a la malla nueva.
@@ -996,9 +1209,22 @@
  
          bool DeleteEdgeLoopEdit(); // Delete > Edge Loops: disuelve el loop seleccionado (inverso del loop cut)
          bool DissolveVerticesEdit();
+@@ -1332,6 +1334,10 @@ class Mesh : public Object {
+         // por posicion (redondea); flat=split + normal de cara (aplana). false si
+         // no hay caras seleccionadas.
+         bool ShadeEdit(bool smooth);
++        void ShadeObject(int mode);           // 0 flat, 1 smooth, 2 auto smooth (30 deg), whole mesh
++        std::map<std::string, float> bevelWeights; // 0..1 per edge, keyed like sharpEdges
++        float BevelWeightSelected();          // mean of the selected edges, -1 = none selected
++        void SetBevelWeightSelected(float w);
+ 
+         // RECALCULATE NORMALS (menu Face): re-orienta el winding de las caras sel (o
+         // todas si no hay sel) para que las normales miren para AFUERA respecto al centro
+diff --git a/libs/Whisk3DCore/objects/Objects.cpp b/libs/Whisk3DCore/objects/Objects.cpp
+index 0e8d0c4..c38b0e0 100644
 --- a/libs/Whisk3DCore/objects/Objects.cpp
 +++ b/libs/Whisk3DCore/objects/Objects.cpp
-@@ -382,6 +382,7 @@
+@@ -382,6 +382,7 @@ Object::Object(Object* parent, const std::string& newName, Vector3 Pos, Vector3
      : Parent(parent), generatedBySerial(0),
        visible(true),
        renderable(true),
@@ -1006,7 +1232,7 @@
        listingRail(255),
        isStatic(true),   // por defecto NO se mueve en runtime (convencion RenderWare); el juego marca dinamicos a Crash/enemigos
        projectsShadow(true), receivesShadow(true),   // (las sombras en tiempo real:, las dos prendidas)
-@@ -1038,7 +1039,7 @@
+@@ -1038,7 +1039,7 @@ bool Object::SelectComplete(bool IncludeCollections){
      //si hay algo seleccionado retorna true para deseleccionar todo
      if (select) return true;
  
@@ -1015,7 +1241,7 @@
          select = true;
          ObjSelects.push_back(this);
          if (!ActiveObj) ActiveObj = this;
-@@ -1053,7 +1054,7 @@
+@@ -1053,7 +1054,7 @@ bool Object::SelectComplete(bool IncludeCollections){
  
  void Object::InvertCompleteSelection(bool IncludeCollections){
      // flip al mismo conjunto de objetos elegibles que SelectComplete
@@ -1024,9 +1250,11 @@
          select = !select;
          if (select){
              ObjSelects.push_back(this);
+diff --git a/libs/Whisk3DCore/objects/Objects.h b/libs/Whisk3DCore/objects/Objects.h
+index 0955b69..4437d65 100644
 --- a/libs/Whisk3DCore/objects/Objects.h
 +++ b/libs/Whisk3DCore/objects/Objects.h
-@@ -171,6 +171,7 @@
+@@ -171,6 +171,7 @@ class Object {
          // se VE en el viewport pero puede NO salir en el render final (la foto/
          // los pases): la marca clasica de "renderizable" de los editores 3D
          bool renderable;
@@ -1034,9 +1262,11 @@
          // la LISTA DEL RIEL de su Culling padre (metodo riel): 1 = el nodo actual lo ve, 0 = no lo ve, 255 = no se sabe
          // (sin padre de riel o sin dato). La pone Culling::RailApplyNode al cambiar de nodo; la lee la rutina
          // ("Skip if not listed") cuando el hijo lo dibuja ella y no el Culling
+diff --git a/libs/Whisk3DCore/objects/Primitives.cpp b/libs/Whisk3DCore/objects/Primitives.cpp
+index 20986f5..cf0311c 100644
 --- a/libs/Whisk3DCore/objects/Primitives.cpp
 +++ b/libs/Whisk3DCore/objects/Primitives.cpp
-@@ -97,7 +97,8 @@
+@@ -97,7 +97,8 @@ Object* NewMesh(MeshType type, Object* parent, bool query){
      Mesh* mesh = new Mesh(parent, cursor3D.pos);
      if (type == MeshType::plane || type == MeshType::cube ||
          type == MeshType::circle || type == MeshType::UVsphere ||
@@ -1046,7 +1276,7 @@
          mesh->meshType = (int)type;
          if (type == MeshType::UVsphere){
              mesh->meshSize = 1.0f;   // radio
-@@ -109,6 +110,12 @@
+@@ -109,6 +110,12 @@ Object* NewMesh(MeshType type, Object* parent, bool query){
              mesh->meshSize2 = 0.0f;  // radio2 (punta) -> puntiagudo
              mesh->meshDepth = 2.0f;  // altura
              mesh->meshVerts = 8;     // vertices
@@ -1059,7 +1289,7 @@
          } else if (type == MeshType::cylinder){
              mesh->meshSize = 1.0f;   // radio (unico)
              mesh->meshDepth = 2.0f;  // altura
-@@ -125,7 +132,8 @@
+@@ -125,7 +132,8 @@ Object* NewMesh(MeshType type, Object* parent, bool query){
                         : (type == MeshType::plane)    ? T("Plane")
                         : (type == MeshType::UVsphere) ? T("UVSphere")
                         : (type == MeshType::cone)     ? T("Cone")
@@ -1069,15 +1299,10 @@
      } else if (type == MeshType::vertex) {
          // 1 VERT SUELTO en el origen local (la malla ya se ubica en el cursor 3D). looseVerts lo preserva en el
          // rebuild (sino, al no estar en ninguna cara/arista, GenerateRender lo descartaria). Se ve en Edit Mode.
-@@ -449,6 +457,43 @@
-         vertexSize = (int)(vp.size()/3);
-         vertex = new GLfloat[vp.size()]; for (size_t i=0;i<vp.size();i++) vertex[i]=vp[i];
-         normals = new GLbyte[vn.size()]; for (size_t i=0;i<vn.size();i++) normals[i]=vn[i];
-+        uv = new GLfloat[vu.size()]; for (size_t i=0;i<vu.size();i++) uv[i]=vu[i];
-+        vertexColor = new GLubyte[vertexSize*4]; for (int i=0;i<vertexSize*4;i++) vertexColor[i]=255;
-+        facesSize = (int)tris.size();
-+        faces = new MeshIndex[facesSize>0?facesSize:1]; for (int i=0;i<facesSize;i++) faces[i]=tris[i];
-+    }
+@@ -454,6 +462,43 @@ void Mesh::Regenerate(){
+         facesSize = (int)tris.size();
+         faces = new MeshIndex[facesSize>0?facesSize:1]; for (int i=0;i<facesSize;i++) faces[i]=tris[i];
+     }
 +    else if (type == (int)MeshType::torus){
 +        // ring in the XZ plane (Y up). meshSize / meshSize2 = major / minor radius. Capped so that flat
 +        // shading (4 vertices per face) stays inside the 16 bit indices.
@@ -1110,12 +1335,19 @@
 +        vertexSize = (int)(vp.size()/3);
 +        vertex = new GLfloat[vp.size()]; for (size_t i=0;i<vp.size();i++) vertex[i]=vp[i];
 +        normals = new GLbyte[vn.size()]; for (size_t i=0;i<vn.size();i++) normals[i]=vn[i];
-         uv = new GLfloat[vu.size()]; for (size_t i=0;i<vu.size();i++) uv[i]=vu[i];
-         vertexColor = new GLubyte[vertexSize*4]; for (int i=0;i<vertexSize*4;i++) vertexColor[i]=255;
-         facesSize = (int)tris.size();
++        uv = new GLfloat[vu.size()]; for (size_t i=0;i<vu.size();i++) uv[i]=vu[i];
++        vertexColor = new GLubyte[vertexSize*4]; for (int i=0;i<vertexSize*4;i++) vertexColor[i]=255;
++        facesSize = (int)tris.size();
++        faces = new MeshIndex[facesSize>0?facesSize:1]; for (int i=0;i<facesSize;i++) faces[i]=tris[i];
++    }
+     else { vertexSize = 0; facesSize = 0; } // no es una primitiva conocida
+ 
+     MaterialGroup g;
+diff --git a/main/io/CompileGame.cpp b/main/io/CompileGame.cpp
+index 1c863b7..33cb5ac 100644
 --- a/main/io/CompileGame.cpp
 +++ b/main/io/CompileGame.cpp
-@@ -1821,6 +1821,7 @@
+@@ -1821,6 +1821,7 @@ static const char* kSources3D[] = {
      "${CORE}/importers/import_wobj.cpp",  // mallas .obj referenciadas (proyectos viejos)
      "${CORE}/edit/MeshEdit.cpp",          // genera la malla de render (modificadores, bordes, PVS)
      "${CORE}/edit/Wireframe.cpp",         // modificador de malla Wireframe
@@ -1123,9 +1355,11 @@
      "${CORE}/edit/BooleanMod.cpp",        // BooleanPoly: el modificador booleano de Mesh_ApplyStack
      "${CORE}/edit/ScatterMod.cpp",        // W3dScatterRun: el modificador Scatter (copias de otros objetos sobre la malla)
      "${CORE}/edit/Decimate.cpp",
+diff --git a/main/io/SaveW3D.cpp b/main/io/SaveW3D.cpp
+index 75baf72..1701e55 100644
 --- a/main/io/SaveW3D.cpp
 +++ b/main/io/SaveW3D.cpp
-@@ -414,6 +414,7 @@
+@@ -414,6 +414,7 @@ static std::string RoutineEmitTexture(std::string& path, void* cx) { return Asse
  static void CommonFields(std::string& s, int ind, Object* o) {
      JSang(s, ind); s += "\"name\": "; JEsc(s, o->name); s += ",\n";
      if (!o->visible) { JSang(s, ind); s += "\"visible\": false,\n"; }
@@ -1133,7 +1367,7 @@
      if (const W3dStrip* strip = W3dStripOf(o)) {
          JSang(s, ind);
          s += "\"strip\": " + W3dStripJson(*strip) + ",\n";
-@@ -1816,6 +1817,11 @@
+@@ -1816,11 +1817,26 @@ static const char* ModTypeStr(int t) {
          case ModifierType::Decimate:           return "decimate";
          case ModifierType::Wireframe:          return "wireframe";
          case ModifierType::Displace:           return "displace";
@@ -1145,7 +1379,22 @@
      }
      return NULL;   // Armature va aparte (modArmature); un tipo nuevo se agrega aca y en el lector
  }
-@@ -1876,6 +1882,20 @@
+ 
+ static void WriteModifiers(std::string& s, Mesh* m, int ind, CtxSave* cx) {
++    if (!m->bevelWeights.empty()) {   // 56 hex digits per edge: 24 key bytes + float
++        static const char* H = "0123456789abcdef";
++        s += ",\n"; JSang(s, ind); s += "\"bevelWeights\": \"";
++        for (std::map<std::string, float>::const_iterator it = m->bevelWeights.begin(); it != m->bevelWeights.end(); ++it) {
++            if (it->first.size() != 24) continue;
++            const std::string rec = it->first + std::string((const char*)&it->second, 4);
++            for (size_t k = 0; k < rec.size(); k++) { const unsigned char c = rec[k]; s += H[c >> 4]; s += H[c & 15]; }
++        }
++        s += "\"";
++    }
+     bool any = false;
+     for (size_t i = 0; i < m->modifiers.size(); i++)
+         if (m->modifiers[i] && ModTypeStr(m->modifiers[i]->type)) { any = true; break; }
+@@ -1876,6 +1892,21 @@ static void WriteModifiers(std::string& s, Mesh* m, int ind, CtxSave* cx) {
              s += ", \"midlevel\": "; JNum(s, d.midlevel);
              s += ", \"vertexGroup\": "; JEsc(s, d.group);
              s += ", \"invertGroup\": "; s += d.invertGroup ? "true" : "false";
@@ -1158,6 +1407,7 @@
 +            s += ", \"width\": "; JNum(s, md->bevel.width);
 +            s += ", \"segments\": "; JNum(s, md->bevel.segments);
 +            s += ", \"angle\": "; JNum(s, md->bevel.angle);
++            s += ", \"limit\": "; JNum(s, (float)md->bevel.limit);
 +        } else if (md->type == ModifierType::Weld) {
 +            s += ", \"distance\": "; JNum(s, md->weld.distance);
 +        } else if (md->type == ModifierType::Smooth) {
@@ -1166,6 +1416,9 @@
          } else if (md->type == ModifierType::Wireframe) {
              const WireframeOptions& w = md->wireframe;
              s += ", \"thickness\": "; JNum(s, w.thickness);
+diff --git a/main/io/W3dPython.cpp b/main/io/W3dPython.cpp
+new file mode 100644
+index 0000000..156249b
 --- /dev/null
 +++ b/main/io/W3dPython.cpp
 @@ -0,0 +1,110 @@
@@ -1279,6 +1532,9 @@
 +    if (!confirmPopup) confirmPopup = new ConfirmPopup();
 +    confirmPopup->Open(T("Run this script? Only run scripts you trust: they can change your files."), RunPending);
 +}
+diff --git a/main/io/W3dPython.h b/main/io/W3dPython.h
+new file mode 100644
+index 0000000..caebc38
 --- /dev/null
 +++ b/main/io/W3dPython.h
 @@ -0,0 +1,10 @@
@@ -1292,9 +1548,23 @@
 +void W3dRunPythonCode(const std::string& code);                  // runs the text and imports the result
 +void W3dRunPythonFilePrompt(const std::string& path);            // asks first, then runs the file
 +#endif
+diff --git a/main/objects/ObjectMode.cpp b/main/objects/ObjectMode.cpp
+index 00777dd..0643e02 100644
+--- a/main/objects/ObjectMode.cpp
++++ b/main/objects/ObjectMode.cpp
+@@ -1506,6 +1506,7 @@ Object* W3dDuplicateOne(Object* src, bool linked) {
+         // la copia, asi que ni el escritor tenia de que quejarse.
+         d->sharpEdges = m->sharpEdges;
+         d->seamEdges  = m->seamEdges;
++        d->bevelWeights = m->bevelWeights;
+         d->looseEdges = m->looseEdges;   // bordes/verts SUELTOS (un "Add > Vertex", lo que deja un delete)
+         d->looseVerts = m->looseVerts;
+         // VERTEX ANIMS (deep copy REAL): cada VertexFrame es duenio de sus buffers -> copia plana
+diff --git a/main/test/commands/Objects.cpp b/main/test/commands/Objects.cpp
+index 46244ba..4b213ac 100644
 --- a/main/test/commands/Objects.cpp
 +++ b/main/test/commands/Objects.cpp
-@@ -1151,7 +1151,9 @@
+@@ -1151,7 +1151,9 @@ bool ScriptObjectsCmd(const std::string& cmd, std::istringstream& ss, std::strin
          std::string t; ss >> t;
          int type = (t=="screw")?0:(t=="mirror")?1:(t=="array")?2:(t=="subsurf")?3:(t=="boolean")?4:(t=="cullingtri")?(int)ModifierType::CullingTri:
                     (t=="scatter")?(int)ModifierType::Scatter:(t=="wireframe")?(int)ModifierType::Wireframe:
@@ -1305,9 +1575,11 @@
          if (type < 0) { err = "tipo de modificador desconocido: '" + t + "'"; return false; }
          UndoModAdd(m, type); m->GenerateMeshModified(); return true; // la MISMA puerta que el boton Add (deja paso de undo)
      }
+diff --git a/main/ui/ViewPorts/IDE.cpp b/main/ui/ViewPorts/IDE.cpp
+index bb71198..4fae42c 100644
 --- a/main/ui/ViewPorts/IDE.cpp
 +++ b/main/ui/ViewPorts/IDE.cpp
-@@ -67,6 +67,7 @@
+@@ -67,6 +67,7 @@ static std::string IdeNum(int v) {
      sprintf(buf, "%d", v);
      return std::string(buf);
  }
@@ -1315,7 +1587,7 @@
  static bool IdeFinishesIn(const std::string& s, const char* suf) {
      size_t ls = s.size(), lf = 0;
      while (suf[lf]) lf++;
-@@ -124,7 +125,7 @@
+@@ -124,7 +125,7 @@ std::string IDEScriptName(const std::string& path) {
  //  arbol vivo ya tiene las rutas resueltas (y cubre lo editado sin guardar).
  // ---------------------------------------------------------------------------
  static void IdeAddPath(const std::string& path, std::vector<std::string>* out) {
@@ -1324,7 +1596,7 @@
      for (size_t i = 0; i < out->size(); i++)
          if (IdeSameFile((*out)[i], path)) return;
      out->push_back(path);
-@@ -159,7 +160,7 @@
+@@ -159,7 +160,7 @@ void IDECollectScripts(std::vector<std::string>* paths) {
          std::vector<std::string> ents;
          W3dProjectScriptEntries(ents);
          for (size_t i = 0; i < ents.size(); i++)
@@ -1333,7 +1605,7 @@
          return;
      }
      std::string dir = IdeFolderProject();
-@@ -168,7 +169,7 @@
+@@ -168,7 +169,7 @@ void IDECollectScripts(std::vector<std::string>* paths) {
      std::vector<w3dFileSystem::DirEntry> ents;
      if (w3dFileSystem::ListDir(folder, ents))
          for (size_t i = 0; i < ents.size(); i++)
@@ -1342,7 +1614,7 @@
                  IdeAddPath(folder + "/" + ents[i].name, paths);
  }
  
-@@ -1902,9 +1903,20 @@
+@@ -1902,9 +1903,20 @@ void IDE::SyncBar() {
      if (b->text != t) b->text = t;
      Button* c = BarRoleBtn(BarButtons, BRIDE_Compile);
      const bool shader = IdeIsGLSL(file);
@@ -1364,6 +1636,8 @@
      if (!IdeIsGLSL(file)) return;
      bool used = false;
      for (size_t i = 0; i < Materials.size() && !used; i++) used = Materials[i] && Materials[i]->shaderFile == file;
+diff --git a/main/ui/ViewPorts/LayoutInput.cpp b/main/ui/ViewPorts/LayoutInput.cpp
+index 923a17c..9eb27cb 100644
 --- a/main/ui/ViewPorts/LayoutInput.cpp
 +++ b/main/ui/ViewPorts/LayoutInput.cpp
 @@ -41,6 +41,7 @@
@@ -1374,7 +1648,7 @@
  #include "edit/BoxSelect.h"    // Box Select (tecla B / menu Select)
  #include "ViewPorts/ViewPort3D.h"
  #include "ViewPorts/Outliner.h"
-@@ -1878,6 +1879,7 @@
+@@ -1878,6 +1879,7 @@ void AddPlane(){    AfterCreateAdd(NewMesh(MeshType::plane, NULL, false)); }
  void AddCube(){     AfterCreateAdd(NewMesh(MeshType::cube, NULL, false)); }
  void AddCircle(){   AfterCreateAdd(NewMesh(MeshType::circle, NULL, false)); }
  void AddUVSphere(){ AfterCreateAdd(NewMesh(MeshType::UVsphere, NULL, false)); }
@@ -1382,7 +1656,7 @@
  void AddCone(){     AfterCreateAdd(NewMesh(MeshType::cone, NULL, false)); }
  void AddCylinder(){ AfterCreateAdd(NewMesh(MeshType::cylinder, NULL, false)); }
  // el Core lo bautiza "Empty" (no conoce T()): como la luz y el sonido, el editor le pone el nombre en el idioma
-@@ -2431,6 +2433,9 @@
+@@ -2431,6 +2433,9 @@ void AddImportUI(){
      OpenFileBrowser(T("Load UI"), T("Open"), ".w3dui .json", UIImportPicked);
  }
  
@@ -1392,7 +1666,7 @@
  // submenu Imports (OBJ/FBX/glTF/GLB/STL). Nombres de formato: NO se traducen (son marcas).
  static const MenuDef ADD_IMPORTS[] = {
      { "OBJ",  AddImportObj,  NULL, ICON(IconType::mesh) },
-@@ -2439,6 +2444,7 @@
+@@ -2439,6 +2444,7 @@ static const MenuDef ADD_IMPORTS[] = {
      { "GLB",  AddImportGlb,  NULL, ICON(IconType::mesh) },
      { "STL",  AddImportStl,  NULL, ICON(IconType::mesh) },
      { "Whisk3D UI", AddImportUI, NULL, ICON(IconType::texture) },
@@ -1400,7 +1674,7 @@
  };
  
  // submenu Mesh: las PRIMITIVAS. Eran 8 de las 19 filas del menu Add y lo hacian una
-@@ -2451,6 +2457,7 @@
+@@ -2451,6 +2457,7 @@ static const MenuDef ADD_MESHES[] = {
      { "UV Sphere",  AddUVSphere,        NULL, ICON(IconType::circle) },
      { "Cone",       AddCone,            NULL, ICON(IconType::cone) },
      { "Cylinder",   AddCylinder,        NULL, ICON(IconType::cylinder) },
@@ -1408,7 +1682,28 @@
      { "Vertex",     AddVertex,          NULL, ICON(IconType::mesh) },
  };
  
-@@ -5173,7 +5180,7 @@
+@@ -3466,6 +3473,7 @@ void LayoutActionObject(int aId) {
+         case 395: LayoutEditHide(0); break;      // Mesh > Show/Hide > Hide Selected (H)
+         case 396: LayoutEditHide(1); break;      // Mesh > Show/Hide > Hide Unselected (Shift+H)
+         case 397: LayoutEditHide(2); break;      // Mesh > Show/Hide > Reveal Hidden (Alt+H)
++        case 332: if (InteractionMode == EditMode && g_editMesh) OpenEdgeItemPanel((Mesh*)g_editMesh); break;
+         case 330: LayoutMarkSharp(true);  break; // Edge > Mark Sharp
+         case 331: LayoutMarkSharp(false); break; // Edge > Clear Sharp
+         case 340: LayoutLoopCutFromActive(); break; // Edge/Face > Loop Cut and Slide (elemento activo)
+@@ -3486,6 +3494,12 @@ void LayoutActionObject(int aId) {
+         case 359: LayoutMarkSeam(false); break; // UV > Clear Seam
+         case 430: case 431: case 432: case 433: case 434: case 435: case 436: case 437:
+             ProportionalSetType(aId - 430); break;   // Proportional Editing > curva de caida
++        case 900: case 901: case 902: {   // Object > Shade Flat / Smooth / Auto Smooth
++            if (InteractionMode != ObjectMode) break;
++            for (size_t i = 0; i < ObjSelects.size(); i++)
++                if (ObjSelects[i] && ObjSelects[i]->getType() == ObjectType::mesh) ((Mesh*)ObjSelects[i])->ShadeObject(aId - 900);
++            g_redraw = true;
++            break; }
+         case 200: SetOriginGeometryToOrigin(); break; // Set Origin > Geometry to Origin
+         case 201: SetOriginOriginToGeometry(); break; // Set Origin > Origin to Geometry
+         case 202: SetOriginToCursor();         break; // Set Origin > Origin to 3D Cursor
+@@ -5173,7 +5187,7 @@ static void IDELoadLuaPicked(const std::string& picked) {
  void LayoutIDELoadLua(IDE* ide, const std::string& path) { gIDEMenuOf = ide; IDELoadLuaPicked(path); }
  static void LayoutActionIDEScript(int id) {
      IDE* ide = gIDEMenuOf;
@@ -1417,7 +1712,7 @@
      if (!ide || id < 0 || id >= (int)gIDEScriptPaths.size()) return;
      const std::string& path = gIDEScriptPaths[id];
      if (path == ide->file) return; // ya es el abierto
-@@ -5288,6 +5295,7 @@
+@@ -5288,6 +5302,7 @@ static bool IDENewFileAction(const SaveAsDestination& d, bool force, bool* exist
      std::string low = ext; for (size_t i = 0; i < low.size(); i++) low[i] = (char)tolower((unsigned char)low[i]);
      const bool shader = (low == ".glsl" || low == ".frag" || low == ".vert" || low == ".shader");
      const char* tmpl = shader ? W3dShaderTemplate()
@@ -1425,7 +1720,7 @@
                                : (low == ".lua" ? "-- un script de Whisk3D: start() una vez al empezar, update(dt) en cada cuadro\n"
                                                   "function start()\nend\n\nfunction update(dt)\nend\n" : "");
      std::string path;
-@@ -5367,7 +5375,7 @@
+@@ -5367,7 +5382,7 @@ static void LayoutActionIDEFile(int id) {
          case IDEA_SaveAs: IDEOpenSaveAs(ide); break;
          case IDEA_ToW3d:       IDEMoveToW3d(ide); break;
          case IDEA_OutsideW3d:    OpenFileBrowser(T("Save outside the .w3d..."), T("Use this folder"), ".lua", IDEOutsidePicked, true); break;
@@ -1434,7 +1729,7 @@
          case IDEA_New:       IDEOpenNewFile(); break;
      }
      g_redraw = true;
-@@ -6344,7 +6352,10 @@
+@@ -6344,7 +6359,10 @@ static void ActionDelete(int aId) {
          g_redraw = true; return;
      }
      int dt = (aId == 361) ? SelVertex : (aId == 362) ? SelEdge : SelFace;
@@ -1446,9 +1741,19 @@
      g_redraw = true;
  }
  
+@@ -6657,6 +6675,7 @@ PopupMenu* LayoutSubmenuEditEdge() {
+         gMenuEdge->Add(T("Snap"), 0, (int)IconType::snap, LayoutSubmenuSnap())->shortcut = "@global.menuSnap";
+         gMenuEdge->Add(T("Mark Sharp"), 330, IconType::selEdge);
+         gMenuEdge->Add(T("Clear Sharp"), 331, IconType::selEdge);
++        gMenuEdge->Add(T("Bevel Weight (N)"), 332, IconType::selEdge);
+         gMenuEdge->Add(T("Mark Seam"), 358, IconType::selEdge);   // costuras del unwrap (tambien en el menu U)
+         gMenuEdge->Add(T("Clear Seam"), 359, IconType::selEdge);
+         // (Delete se movio al menu "Mesh": es comun a vertice/borde/cara)
+diff --git a/main/ui/ViewPorts/Outliner.cpp b/main/ui/ViewPorts/Outliner.cpp
+index 1a4cedf..1714baa 100644
 --- a/main/ui/ViewPorts/Outliner.cpp
 +++ b/main/ui/ViewPorts/Outliner.cpp
-@@ -176,6 +176,7 @@
+@@ -176,6 +176,7 @@ bool g_outShowConstructor = true;
  bool g_outShowRoutines = true;
  bool g_outShowEyes = true;
  bool g_outShowRender = true;
@@ -1456,7 +1761,7 @@
  static bool OutHidden(Object* o) {
      if (o && o->IsLocalPrefabContent()) return true;
      if (W3dStripIsAttachedAudio(o)) return true;
-@@ -656,10 +657,10 @@
+@@ -656,10 +657,10 @@ void Outliner::Render(){
      //esto es para recortar y que no se ponga el texto encima de los ojos de la derecha
      w3dEngine::Enable(w3dEngine::ScissorTest);
      if (scrollX){
@@ -1469,7 +1774,7 @@
      }
  
      cullBaseY = PosY + borderGS + BarTopOffset(); rowDFS = 0; // culling: Y de la 1er fila del recorrido de NOMBRES
-@@ -897,6 +898,14 @@
+@@ -897,6 +898,14 @@ void Outliner::DrawEyes(Object* obj, bool hidden, bool noRender){
      if (RowInView(row)) {
          w3dEngine::PushMatrix();
          w3dEngine::Translatef(0, (GLfloat)OutYOfRow((int)row), 0);
@@ -1484,7 +1789,7 @@
          // OJO (visible): ocultado por si mismo o por un PADRE oculto -> tenue. Sin la columna de la CAMARA, el ojo
          // ocupa su lugar (pegado a la derecha)
          if (!g_outShowRender) w3dEngine::Translatef((GLfloat)(IconSizeGS + gapGS), 0, 0);
-@@ -1592,6 +1601,19 @@
+@@ -1592,6 +1601,19 @@ void Outliner::ClickSelect(int mx, int my) {
      // lugar (pegado a la derecha)
      if (!g_outShowRender) { inEye = inCamera; inCamera = false; }
      if (!g_outShowEyes) inEye = false;
@@ -1504,9 +1809,19 @@
      // Las filas virtuales tienen su propia selección y quedan fuera del arrastre de objetos.
      if (hv.rig) {
          dragObject = NULL;
+diff --git a/main/ui/ViewPorts/OutlinerResources.cpp b/main/ui/ViewPorts/OutlinerResources.cpp
+index cc794d1..414086a 100644
 --- a/main/ui/ViewPorts/OutlinerResources.cpp
 +++ b/main/ui/ViewPorts/OutlinerResources.cpp
-@@ -708,8 +708,8 @@
+@@ -681,6 +681,7 @@ void Outliner::ChangeGrid(bool on) {
+ 
+ // ---- los menus (uno de cada, compartidos: los arma el outliner que los abre) ----
+ static PopupMenu* gMenuView = NULL;
++void AddCollection();
+ static PopupMenu* gMenuObject = NULL;
+ static PopupMenu* gMenuSelection = NULL;
+ static PopupMenu* gMenuMove = NULL;
+@@ -708,8 +709,8 @@ static bool gHookOk = ViewportForgetRegister(ForgetOutliner);
  // ---- VISTA: Escena / Biblioteca / cada libreria + vincular / desvincular ----
  enum { VIS_LINK = 900, VIS_GRID = 901, VIS_UNLINK = 950 };
  // filtros de la vista Escena (checks: el menu queda abierto; la accion solo redibuja)
@@ -1517,7 +1832,7 @@
  static void PickedLib(const std::string& path) {
      std::string reason;
      if (!W3dExtLibLink(path, &reason)) { Notify(std::string(T("Not linked")) + ": " + T(reason.c_str()), true); return; }
-@@ -809,6 +809,7 @@
+@@ -809,6 +810,7 @@ static void BuildMenuOptions(Outliner* o) {
          gMenuOptions->AddCheck(T("Constructor"), VIS_SHOW_CONSTRUCTOR, &g_outShowConstructor);
          gMenuOptions->AddCheck(T("Routines"), VIS_SHOW_ROUTINES, &g_outShowRoutines);
          gMenuOptions->AddCheck(T("Visibility icons"), VIS_SHOW_EYES, &g_outShowEyes, (int)IconType::visible);
@@ -1525,9 +1840,51 @@
          gMenuOptions->AddCheck(T("Render icons"), VIS_SHOW_RENDER, &g_outShowRender, (int)IconType::camera);
      }
  }
+@@ -838,7 +840,7 @@ static void BuildMenuView(Outliner* o) {
+ // ---- OBJETO (Escena: el objeto activo / la seleccion; Biblioteca: el cursor / la seleccion) ----
+ enum { OBJ_DELETE = 1, OBJ_RENAME, OBJ_MOVE, OBJ_HIDE, OBJ_DUPLICATE, OBJ_DUPLICATE_VINC,
+        REC_DELETE, REC_RENAME, REC_DUPLICATE, REC_USERS, REC_PURGE, REC_NEW_FOLDER,
+-       OBJ_CREATE_PREFAB, OBJ_UNPACK, REC_INSIDE, REC_OUTSIDE, REC_UPDATE_TEX, REC_REFRESH_MATERIAL, REC_CONVERT_GAME, REC_CONVERT_SCENE, REC_IMPORT };
++       OBJ_CREATE_PREFAB, OBJ_UNPACK, REC_INSIDE, REC_OUTSIDE, REC_UPDATE_TEX, REC_REFRESH_MATERIAL, REC_CONVERT_GAME, REC_CONVERT_SCENE, REC_IMPORT, OBJ_NEW_COLLECTION };
+ // "New Folder" del CLICK DERECHO: en la carpeta de lo que estaba abajo del mouse (una carpeta: adentro; un recurso: al
+ // lado; el hueco: la raiz)
+ static bool gNewFolderCtx = false;
+@@ -954,6 +956,22 @@ static void ActionPickedObject(int id) {
+     switch (id) {
+         case OBJ_DELETE:   OpenConfirmDelete(true); break;
+         case OBJ_RENAME: o->ActionRename(); break;
++        case OBJ_NEW_COLLECTION: {   // selected objects (if any) move into the new one
++            std::vector<Object*> sel = ObjSelects;
++            AddCollection();
++            Object* col = ActiveObj;
++            if (col && col->getType() == ObjectType::collection) {
++                for (size_t i = 0; i < sel.size(); i++) {
++                    bool inside = false;
++                    for (Object* p = sel[i]->Parent; p; p = p->Parent)
++                        if (std::find(sel.begin(), sel.end(), p) != sel.end()) inside = true;
++                    if (!inside && sel[i] != col) ReparentKeepTransform(sel[i], col);
++                }
++                col->expanded = true;
++                o->Resize(o->width, o->height);
++                o->ActionRename();
++            }
++            break; }
+         case OBJ_MOVE:    o->MoveStart(); break;
+         case OBJ_HIDE:  UndoCaptureVisibility(); ChangeVisibilityObj(); break;
+         case OBJ_DUPLICATE: o->DuplicateScene(false); break;
+@@ -1068,6 +1086,7 @@ static void BuildMenuObject(Outliner* o, bool onResource = true) {
+         W3dPrefabMenuEdit(gMenuObject);
+         it = WithShortcut(gMenuObject->Add(T("Delete"), OBJ_DELETE, IconType::trash), "@out.delete");
+         Gray(it, !has);
++        gMenuObject->Add(T("New Collection"), OBJ_NEW_COLLECTION, IconType::archive);
+         it = WithShortcut(gMenuObject->Add(T("Rename"), OBJ_RENAME, IconType::list), "@out.rename");
+         Gray(it, (ActiveObj == NULL));
+         it = WithShortcut(gMenuObject->Add(T("Move"), OBJ_MOVE, IconType::move), "@out.move");
+diff --git a/main/ui/ViewPorts/Pick3D.cpp b/main/ui/ViewPorts/Pick3D.cpp
+index d814f24..012e7e9 100644
 --- a/main/ui/ViewPorts/Pick3D.cpp
 +++ b/main/ui/ViewPorts/Pick3D.cpp
-@@ -79,7 +79,7 @@
+@@ -79,7 +79,7 @@ static bool PickUsesGLES2() {
  
  // Tipos seleccionables por click: mallas, guias del viewport y objetos con icono.
  static bool PickSelectable(Object* obj) {
@@ -1536,7 +1893,7 @@
      ObjectType t = obj->getType();
      // si el overlay de ese TIPO esta oculto (submenu "Objects"), tampoco se puede pickear (no se ve -> no se clickea).
      extern bool g_showLights, g_showCamera, g_showEmpty;
-@@ -1096,7 +1096,7 @@
+@@ -1096,7 +1096,7 @@ static void BoxCollect(Object* o, std::vector<Object*>& out) {
          if (!c || c->IsLocalPrefabContent()) continue;
          // (las RUTINAS -sin transformacion: Constructor, Limpiar pantalla- no estan en la escena 3D: una caja o el pincel
          //  que pasaba por el origen las elegia)
@@ -1545,12 +1902,15 @@
          BoxCollect(c, out);   // las colecciones no se seleccionan, pero sus hijos si
      }
  }
+diff --git a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp b/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
+index fe82211..1245554 100644
 --- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
 +++ b/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
-@@ -8,6 +8,10 @@
+@@ -8,6 +8,11 @@
  #include "ViewPorts/LayoutTree.h"  // aviso de destruccion de viewports (vpCreator)
  #include "WhiskUI/widgets/PopupMenu.h"          // MenuScreenW / MenuScreenH (tamano ventana)
  #include "edit/MeshEdit.h"              // InsetOptions (el panel "Inset Faces")
++#include "ViewPorts/Notifications.h"
 +#include "edit/SimpleModifiers.h"       // SolidifyOptions (panel "Delete Faces")
 +#include "Undo.h"
 +#include "variables.h"
@@ -1558,10 +1918,21 @@
  #include "ViewPorts/Pick3D.h"           // InsetRedoApply / InsetCurrentOptions
  
  // la malla que el panel esta editando + un espejo float de los vertices (los
-@@ -20,6 +24,29 @@
+@@ -20,6 +25,40 @@ static float gRedoCutsF   = 1.0f;  // Loop Cut: Number of Cuts (espejo float)
  static float gRedoFactorF = 0.0f;  // Loop Cut: Factor (-1..1)
  static RedoMeshPanel* gRedoPanel = NULL;
  
++static float gEdgeWeight = 0.0f;
++static MeshGeoUndo* gEdgeStep = NULL;
++static void EdgeWeightOnChange() {
++    Mesh* m = gRedoMesh;
++    if (!m || InteractionMode != EditMode || (Object*)m != g_editMesh) return;
++    if (!gEdgeStep) gEdgeStep = UndoCaptureAdjustableMeshGeo(m);
++    m->SetBevelWeightSelected(gEdgeWeight);
++    m->GenerateMeshModified();
++    g_redraw = true;
++}
++
 +// "Delete Faces": thickness for what is left. The delete keeps its own undo step; the first
 +// non-zero thickness adds a second, adjustable one.
 +static SolidifyOptions gDelSolid;
@@ -1588,10 +1959,30 @@
  // ============================================================================
  //  EL PANEL NO PUEDE SOBREVIVIR A SU MALLA
  //
-@@ -97,6 +124,25 @@
+@@ -92,11 +131,44 @@ static void BevelPanelOnChange() {
+ }
+ 
+ RedoMeshPanel::RedoMeshPanel(Mesh* m, int mode)
+-    : PopUpBase(mode == TrianglesToQuads ? "Triangles to Quads" : "Add"),
++    : PopUpBase(mode == TrianglesToQuads ? "Triangles to Quads" : mode == EdgeItem ? "Item" : "Add"),
+       group(NULL),
        panelWidth(mode == TrianglesToQuads ? 280 : 200) {
      gRedoMesh = m;
  
++    if (mode == EdgeItem) {
++        group = new GroupPropertie(T("Item"));
++        PropFloat* weight = new PropFloat(T("Bevel Weight"));
++        weight->value = &gEdgeWeight; weight->fineStep = 0.05f; weight->thickStep = 0.1f;
++        weight->dragStep = 0.005f; weight->SetRange(0.0f, 1.0f); weight->centered = true;
++        weight->onChange = EdgeWeightOnChange;
++        group->properties.push_back(weight);
++        group->selectIndex = 0;
++        group->arrow = true;
++        vpCreator = Viewport3DActive; g_redoVpCreator = vpCreator;
++        ResizeGroup();
++        Relocate();
++        return;
++    }
 +    if (mode == DeleteFaces) {
 +        group = new GroupPropertie(T("Delete Faces"));
 +        group->valueWidth = 0.5f;
@@ -1614,7 +2005,7 @@
      if (mode == TrianglesToQuads) {
          TrianglesToQuadsOptions& o = LayoutTrianglesToQuadsOptions();
          group = new GroupPropertie(T("Triangles to Quads"));
-@@ -305,11 +351,29 @@
+@@ -305,11 +377,29 @@ RedoMeshPanel::RedoMeshPanel(Mesh* m, int mode)
                         : (m->meshType == (int)MeshType::UVsphere) ? "Add UV Sphere"
                         : (m->meshType == (int)MeshType::cone)     ? "Add Cone"
                         : (m->meshType == (int)MeshType::cylinder) ? "Add Cylinder"
@@ -1645,7 +2036,7 @@
          PropFloat* radius = new PropFloat(T("Radius"));
          radius->value = &m->meshSize;
          radius->fineStep = 0.05f; radius->thickStep = 0.05f; // flechas: +-0.05 (fino)
-@@ -593,6 +657,17 @@
+@@ -593,6 +683,27 @@ void OpenRedoTrianglesToQuadsPanel(Mesh* m){
      PopUpActive = gRedoPanel;
  }
  
@@ -1660,9 +2051,21 @@
 +    PopUpActive = gRedoPanel;
 +}
 +
++void OpenEdgeItemPanel(Mesh* m){
++    if (!m) return;
++    const float w = m->BevelWeightSelected();
++    if (w < 0.0f) { Notify(T("Select edges first"), true); return; }
++    RedoMeshPanelClose();
++    gEdgeWeight = w; gEdgeStep = NULL;
++    gRedoPanel = new RedoMeshPanel(m, RedoMeshPanel::EdgeItem);
++    PopUpActive = gRedoPanel;
++}
++
  void OpenRedoMeshPanel(Mesh* m){
      if (!m) return;
      if (gRedoPanel){ delete gRedoPanel; gRedoPanel = NULL; } // reemplaza el anterior
+diff --git a/main/ui/ViewPorts/PopUp/RedoMeshPanel.h b/main/ui/ViewPorts/PopUp/RedoMeshPanel.h
+index 061caa1..424ea9a 100644
 --- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.h
 +++ b/main/ui/ViewPorts/PopUp/RedoMeshPanel.h
 @@ -1,6 +1,8 @@
@@ -1674,39 +2077,54 @@
  #include "PopUpBase.h"
  #include "WhiskUI/Propieties/GroupPropertie.h"
  #include "WhiskUI/Propieties/PropFloat.h"
-@@ -15,7 +17,7 @@
+@@ -15,7 +17,7 @@ class Viewport3D;
  // cosa (click afuera).
  class RedoMeshPanel : public PopUpBase {
      public:
 -        enum { TrianglesToQuads = 6 };
-+        enum { TrianglesToQuads = 6, DeleteFaces = 7 };
++        enum { TrianglesToQuads = 6, DeleteFaces = 7, EdgeItem = 8 };
          RedoMeshPanel(Mesh* m, int mode = 0); // 0 = primitiva (Add); 1 = Recalculate Normals
          ~RedoMeshPanel();
  
-@@ -51,6 +53,8 @@
+@@ -51,6 +53,11 @@ void OpenRedoInsetPanel(Mesh* m);
  // abre/reemplaza el panel "Bevel" (Affect, Width Type, Width, Segments, Profile...)
  void OpenRedoBevelPanel(Mesh* m);
  void OpenRedoTrianglesToQuadsPanel(Mesh* m);
 +// after deleting faces: "Delete Faces" with Thickness (starts at 0)
 +void OpenRedoDeleteFacesPanel(Mesh* m, const std::vector<Vector3>& deletedCorners);
++
++// N in Edit Mode: "Item" card with the mean bevel weight of the selected edges
++void OpenEdgeItemPanel(Mesh* m);
  
  // el panel (o su malla) sigue vivo? Lo usa el test 'uipunteros': si borran la malla que edita,
  // el panel tiene que cerrarse, porque sus campos apuntan a MIEMBROS de ella y los ESCRIBEN.
+diff --git a/main/ui/ViewPorts/Properties.h b/main/ui/ViewPorts/Properties.h
+index eca42ec..061a552 100644
 --- a/main/ui/ViewPorts/Properties.h
 +++ b/main/ui/ViewPorts/Properties.h
-@@ -672,6 +672,9 @@
+@@ -65,6 +65,7 @@ Material* NewMaterialInMeshPart(Mesh* mesh, int idx);
+ extern bool gLoadTextureAsNormal;
+ 
+ class Properties;
++class Modifier;
+ struct PropsTexModRows;
+ // el panel de propiedades con el que se INTERACTUO por ultima vez: las
+ // acciones globales (menus de material/textura, rebind) operan sobre el
+@@ -672,6 +673,9 @@ struct PropertiesRows {
      PropBool* propDecSymmetry; PropBool* propDecTriangulate; PropBool* propDecInvert;
      PropBool* propDecPlanar[6];
      PropLabel* propDecFaces;
 +    PropFloat* propSolidThickness; PropFloat* propSolidOffset; PropBool* propSolidEven; PropBool* propSolidRim;
-+    PropFloat* propBevelWidth; PropFloat* propBevelSegments; PropFloat* propBevelAngle; PropButton* propModCopySelected;
++    PropFloat* propBevelWidth; PropFloat* propBevelSegments; PropFloat* propBevelAngle; PropButton* propModCopySelected; PropButton* propBevelLimit; Modifier* BevelShown;
 +    PropFloat* propWeldDistance; PropFloat* propSmoothFactor; PropFloat* propSmoothRepeat;
      PropFloat* propWireThickness; PropFloat* propWireOffset;
      PropBool* propWireBoundary; PropBool* propWireReplace; PropBool* propWireEven; PropBool* propWireRelative;
      PropButton* propDisplaceTexture; PropButton* propDisplaceCoords; PropButton* propDisplaceDirection;
+diff --git a/main/ui/ViewPorts/PropsMeshModifiers.cpp b/main/ui/ViewPorts/PropsMeshModifiers.cpp
+index 97afa3c..6cdd3dc 100644
 --- a/main/ui/ViewPorts/PropsMeshModifiers.cpp
 +++ b/main/ui/ViewPorts/PropsMeshModifiers.cpp
-@@ -73,6 +73,11 @@
+@@ -73,6 +73,11 @@ static void ActionMenuAddModifier(){
          MenuAddModifier->Add(T("Decimate"),            ModifierType::Decimate);
          MenuAddModifier->Add(T("Wireframe"),           ModifierType::Wireframe);
          MenuAddModifier->Add(T("Displace"),            ModifierType::Displace);
@@ -1718,7 +2136,7 @@
          MenuAddModifier->Add(T("Boolean"),             ModifierType::Boolean);
          MenuAddModifier->Add(T("Culling"),             ModifierType::CullingTri); // PVS por triangulo (estilo PS1)
          MenuAddModifier->Add(T("Scatter"),             ModifierType::Scatter);    // copias de otros objetos sobre la malla
-@@ -174,6 +179,29 @@
+@@ -174,6 +179,29 @@ void DuplicateMeshModifier() {
  }
  }
  
@@ -1748,7 +2166,31 @@
  // ===== props del modificador MIRROR (tarjeta de abajo): helper + acciones (param change / target / apply) =====
  static Modifier* ActiveModUI(){
      if (!ActiveObj || ActiveObj->getType()!=ObjectType::mesh) return NULL;
-@@ -954,6 +982,46 @@
+@@ -571,6 +599,23 @@ static void ActionMenuScatSource(){
+     MenuScatSource->Add(T("External .w3d"), ScatterSource::Lib, (int)IconType::lib);
+     PropsOpenMenuUnderButton(MenuScatSource, PropsActive->propScatSource->button);
+ }
++static const char* BevelLimitName(int v){ return v == 2 ? T("Weight") : v == 1 ? T("None") : T("Angle"); }
++static PopupMenu* MenuBevelLimit = NULL;
++static void ActionPickedBevelLimit(int id){
++    Modifier* md = NULL;
++    if (ActiveObj && ActiveObj->getType() == ObjectType::mesh) {
++        Mesh* m = (Mesh*)ActiveObj;
++        if (PropsActive && PropsActive->propBevelLimit) md = PropsActive->BevelShown;
++        if (md) { md->bevel.limit = id; PropsActive->propBevelLimit->button->text = BevelLimitName(id); m->GenerateMeshModified(); g_redraw = true; }
++    }
++}
++static void ActionMenuBevelLimit(){
++    if (!PropsActive || !PropsActive->propBevelLimit) return;
++    if (!MenuBevelLimit){ MenuBevelLimit = new PopupMenu(); MenuBevelLimit->action = ActionPickedBevelLimit; }
++    MenuBevelLimit->Clear();
++    for (int i = 0; i < 3; i++) MenuBevelLimit->Add(BevelLimitName(i), i);
++    PropsOpenMenuUnderButton(MenuBevelLimit, PropsActive->propBevelLimit->button);
++}
+ static const char* ScatSourceName(int s){
+     return s == ScatterSource::Coll ? T("Collection") : s == ScatterSource::Scene ? T("Scene")
+          : s == ScatterSource::Lib ? T("External .w3d") : T("Object");
+@@ -954,6 +999,48 @@ void Properties::BuildMeshModifierGroups() {
      propWireThickness->onChange = propWireOffset->onChange = ActionWireframeChanged;
      propWireBoundary->onChange = propWireReplace->onChange = propWireEven->onChange =
          propWireRelative->onChange = ActionWireframeChanged;
@@ -1783,6 +2225,8 @@
 +    propBevelAngle->SetRange(0.0f, 180.0f);
 +    propBevelAngle->fineStep = 1.0f; propBevelAngle->dragStep = 0.5f;
 +    propBevelWidth->onChange = propBevelSegments->onChange = propBevelAngle->onChange = ActionWireframeChanged;
++    propBevelLimit = new PropButton(T("Limit Method")); propBevelLimit->button->dropdown = true; propBevelLimit->action = ActionMenuBevelLimit;
++    propModifierProps->properties.push_back(propBevelLimit);
 +    propModifierProps->properties.push_back(propBevelWidth);
 +    propModifierProps->properties.push_back(propBevelSegments);
 +    propModifierProps->properties.push_back(propBevelAngle);
@@ -1795,7 +2239,7 @@
      PropertieBase* wireFields[] = { propWireThickness, propWireOffset, propWireBoundary,
          propWireReplace, propWireEven, propWireRelative };
      for (size_t i = 0; i < sizeof(wireFields)/sizeof(wireFields[0]); ++i)
-@@ -1117,6 +1185,7 @@
+@@ -1117,6 +1204,7 @@ void Properties::BuildMeshModifierGroups() {
      propBtnApplyMod = new PropButton(T("Apply Modifier"));
      propBtnApplyMod->action = PropsApplyMeshModifier;
      propModifierProps->properties.push_back(propBtnApplyMod);
@@ -1803,7 +2247,7 @@
      GroupProperties.push_back(propModifierProps);
  }
  
-@@ -1155,7 +1224,7 @@
+@@ -1155,7 +1243,7 @@ void Properties::UpdateMeshModifierGroups(bool modsTab) {
          const bool isDecimate = mod && mod->type == ModifierType::Decimate;
          WireframeOptions* wire = mod && mod->type == ModifierType::Wireframe ? &mod->wireframe : NULL;
          DisplaceOptions* displacement = mod && mod->type == ModifierType::Displace ? &mod->displace : NULL;
@@ -1812,7 +2256,7 @@
          propDisplaceTexture->hidden = propDisplaceCoords->hidden = propDisplaceDirection->hidden =
              propDisplaceGroup->hidden = !displacement;
          propDisplaceStrength->value = displacement ? &displacement->strength : NULL;
-@@ -1168,6 +1237,20 @@
+@@ -1168,6 +1256,22 @@ void Properties::UpdateMeshModifierGroups(bool modsTab) {
              propDisplaceDirection->button->text = DisplaceDirectionName(displacement->direction);
              propDisplaceGroup->button->text = displacement->group.empty() ? std::string(T("None")) : displacement->group;
          }
@@ -1825,7 +2269,9 @@
 +        BevelModOptions* bev = mod && mod->type == ModifierType::Bevel ? &mod->bevel : NULL;
 +        propBevelWidth->value = bev ? &bev->width : NULL;
 +        propBevelSegments->value = bev ? &bev->segments : NULL;
-+        propBevelAngle->value = bev ? &bev->angle : NULL;
++        propBevelAngle->value = bev && bev->limit == 0 ? &bev->angle : NULL;
++        BevelShown = bev ? mod : NULL;
++        propBevelLimit->hidden = !bev; if (bev) propBevelLimit->button->text = BevelLimitName(bev->limit);
 +        propModCopySelected->hidden = !mod;
 +        propWeldDistance->value = mod && mod->type == ModifierType::Weld ? &mod->weld.distance : NULL;
 +        propSmoothFactor->value = smoothing ? &smoothing->factor : NULL;
@@ -1833,9 +2279,42 @@
          propWireThickness->value = wire ? &wire->thickness : NULL;
          propWireOffset->value = wire ? &wire->offset : NULL;
          propWireBoundary->value = wire ? &wire->boundary : NULL;
+diff --git a/main/ui/ViewPorts/ViewPort3D.cpp b/main/ui/ViewPorts/ViewPort3D.cpp
+index b25b1cf..ebc567b 100644
+--- a/main/ui/ViewPorts/ViewPort3D.cpp
++++ b/main/ui/ViewPorts/ViewPort3D.cpp
+@@ -6,6 +6,7 @@
+ #include "objects/Empty.h"          // la REFERENCIA (Vacio con imagen) encima de la imagen trazada
+ #include "objects/LightProbe.h"        // LightProbeNewPass: las sondas de luz tambien en el render a archivo
+ #include "objects/Collection.h"
++#include "ViewPorts/PopUp/RedoMeshPanel.h"
+ #include "render/RealTimeShadows.h"    // W3dShadowsPass / Fin: las sombras en tiempo real en el render a archivo
+ #include "objects/Routine.h"   // g_w3dOnlyGame / W3dHasConstructor: quien limpia la pantalla
+ #include "W3dScene.h"          // W3dScene3DActive (lua dibujar3D(false): el "Clear" del proyecto no corre)
+@@ -389,6 +390,9 @@ Viewport3D::Viewport3D(Vector3 pos){
+         MenuObject = new PopupMenu(); MenuObject->title = T("Object");
+         MenuObject->Add(T("Transform"), 0, IconType::move, MenuTransform);    // abre submenu
+         MenuObject->Add(T("Set Origin"), 4, IconType::pivotCursor, MenuSetOrigin);  // abre submenu
++        MenuObject->Add(T("Shade Smooth"), 901);
++        MenuObject->Add(T("Shade Flat"), 900);
++        MenuObject->Add(T("Shade Auto Smooth"), 902);
+         MenuObject->Add(T("Apply"), 6, IconType::notifOk, MenuApply)->shortcut = "@3d.apply"; // submenu Location/Rotation/Scale/All
+         // IMAN (Shift+S): el cursor 3D a lo seleccionado / al origen, lo seleccionado al cursor... En Modo Objeto solo
+         // se abria con el atajo: en pantallas tactiles y en el N95 no habia forma de mover el cursor 3D. Sus opciones
+@@ -6274,6 +6278,8 @@ void Viewport3D::event_key_down(int keyCode, bool repeat){
+                 // Shift+N: Recalculate Normals (Edit Mode), igual que el menu Face
+                 if (LShiftPressed && state == editNavigation && InteractionMode == EditMode && g_editMesh)
+                     LayoutRecalcNormals();
++                else if (!LShiftPressed && !LCtrlPressed && state == editNavigation && InteractionMode == EditMode && g_editMesh)
++                    OpenEdgeItemPanel((Mesh*)g_editMesh);
+                 break;
+             case W3dK_B:
+                 // Ctrl+B (Edit Mode de malla): BEVEL de las aristas; Ctrl+Shift+B: de los vertices
+diff --git a/main/undo/Undo.cpp b/main/undo/Undo.cpp
+index 49d6892..cde7662 100644
 --- a/main/undo/Undo.cpp
 +++ b/main/undo/Undo.cpp
-@@ -514,14 +514,17 @@
+@@ -514,14 +514,17 @@ private:
      Object* obj;
      bool    visible;   // estado GUARDADO (para el swap)
      bool    renderable;   // (la camarita del outliner: si sale en el render; va en el mismo paso)
@@ -1854,6 +2333,44 @@
          extern bool w3dRenderLights;          // fwd-decl: evita el header pesado de gfx en el build de Symbian
          if (!obj->visible && w3dRenderLights) TurnOffChildLights(obj);
      }
+@@ -806,7 +809,7 @@ private:
+     std::vector<GLbyte>      cornerNormal;
+     std::vector<unsigned char> uvSelVert;
+     std::vector<int>         vertCtrlPoint; int skinNCtrl; // SKINNING: mapeo render-vert -> control-point (sino el undo de una malla skinneada deja el mapeo viejo -> skin roto)
+-    std::set<std::string>    sharpEdges, seamEdges; // bordes sharp/seam (por POSICION). meshSmooth = shading
++    std::set<std::string>    sharpEdges, seamEdges; std::map<std::string, float> bevelWeights; // bordes sharp/seam (por POSICION). meshSmooth = shading
+     std::vector<int>         posRep;     // agrupamiento por posicion de la JAULA: dos verts coincidentes que estaban separados (pre-merge) siguen separados al deshacer
+     bool                     meshSmooth;
+     // FRAMES de las VERTEX ANIMS: el remap de topologia (RemapVertexAnims via GenerateRender)
+@@ -856,7 +859,7 @@ private:
+         vertexSize = s->vertexSize; facesSize = s->facesSize;
+         VertexAnimSnapshot(s, vanims); // los frames de las vertex anims, parejos a ESTA geometria
+         CaptureIdxVanims();            // recien capturado: cada slot esta en su lugar (identidad)
+-        sharpEdges = s->sharpEdges; seamEdges = s->seamEdges; meshSmooth = s->meshSmooth; posRep = s->posRep;
++        bevelWeights = s->bevelWeights; sharpEdges = s->sharpEdges; seamEdges = s->seamEdges; meshSmooth = s->meshSmooth; posRep = s->posRep;
+         normals.clear(); uv.clear(); color.clear(); faces.clear();
+         uvMaps.clear(); colorLayers.clear(); vertexGroups.clear(); uvGroups.clear();
+         uv2dRest = s->uv2dRest;
+@@ -892,7 +895,7 @@ private:
+         if (!color.empty())   { s->vertexColor = new GLubyte[color.size()];    for (size_t i=0;i<color.size();i++)   s->vertexColor[i] = color[i]; }
+         if (!faces.empty())   { s->faces = new MeshIndex[faces.size()];         for (size_t i=0;i<faces.size();i++)   s->faces[i]       = faces[i]; }
+         s->faces3d = faces3d; s->looseEdges = looseEdges; s->looseVerts = looseVerts; s->materialsGroup = materialsGroup;
+-        s->sharpEdges = sharpEdges; s->seamEdges = seamEdges; s->meshSmooth = meshSmooth; s->posRep = posRep;
++        s->bevelWeights = bevelWeights; s->sharpEdges = sharpEdges; s->seamEdges = seamEdges; s->meshSmooth = meshSmooth; s->posRep = posRep;
+         s->FreeLayers();
+         for (size_t i = 0; i < uvMaps.size(); i++)       s->uvMaps.push_back(new UVMap(uvMaps[i]));
+         for (size_t i = 0; i < colorLayers.size(); i++)  s->colorLayers.push_back(new ColorLayer(colorLayers[i]));
+@@ -959,7 +962,7 @@ public:
+         vertCtrlPoint.swap(cur.vertCtrlPoint); skinNCtrl = cur.skinNCtrl; // (faltaban: el redo escribia el mapeo VIEJO -> skin roto)
+         uvActiveMap = cur.uvActiveMap; activeColor = cur.activeColor; activeGroup = cur.activeGroup;
+         uvActiveGroup = cur.uvActiveGroup;
+-        sharpEdges.swap(cur.sharpEdges); seamEdges.swap(cur.seamEdges); meshSmooth = cur.meshSmooth; posRep.swap(cur.posRep);
++        bevelWeights.swap(cur.bevelWeights); sharpEdges.swap(cur.sharpEdges); seamEdges.swap(cur.seamEdges); meshSmooth = cur.meshSmooth; posRep.swap(cur.posRep);
+         vanims.anims.swap(cur.vanims.anims); vanims.has = cur.vanims.has; // los frames de las anims (para rehacer)
+         vanimIdx.swap(cur.vanimIdx);  // el snapshot nuevo salio de la lista VIVA -> sus indices son la identidad
+         // la seleccion que habia en ESE paso (en Edit Mode la jaula se rearma ya con ella)
+diff --git a/platform/android/app/build.gradle b/platform/android/app/build.gradle
+index 4a57725..7619784 100644
 --- a/platform/android/app/build.gradle
 +++ b/platform/android/app/build.gradle
 @@ -1,4 +1,5 @@
@@ -1862,7 +2379,7 @@
  
  // Version = fecha de compilacion YY.MM.DD (mismo criterio que el .deb / .exe).
  def buildDate = new Date().format('yy.MM.dd')
-@@ -30,7 +31,7 @@
+@@ -30,7 +31,7 @@ android {
      compileSdkVersion 36
      defaultConfig {
          applicationId "com.whisk3d"
@@ -1871,7 +2388,7 @@
          targetSdkVersion 36
          versionCode buildCode
          versionName buildDate
-@@ -84,6 +85,11 @@
+@@ -84,6 +85,11 @@ android {
  // SIN androidx: SDLActivity extiende la Activity de Android y el tema es el del sistema (styles.xml). appcompat 1.1.0
  // solo ponia el padre del tema y traia fragment 1.1.0, activity 1.0.0, core, lifecycle... que Google Play marca como
  // versiones obsoletas. Si algun dia hace falta una libreria androidx, que sea una version actual.
@@ -1883,6 +2400,8 @@
  dependencies {
      implementation fileTree(include: ['*.jar'], dir: 'libs')
  }
+diff --git a/platform/android/app/proguard-rules.pro b/platform/android/app/proguard-rules.pro
+index cf96296..2db1f6b 100644
 --- a/platform/android/app/proguard-rules.pro
 +++ b/platform/android/app/proguard-rules.pro
 @@ -92,6 +92,9 @@
@@ -1895,9 +2414,11 @@
  -keep,includedescriptorclasses class com.whisk3d.Whisk3DActivity {
      java.lang.String[] w3dStorageBookmarks();
      boolean videoOpen(java.lang.String, int, int, int, int);
+diff --git a/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java b/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java
+index 5e219bc..8eebb5b 100644
 --- a/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java
 +++ b/platform/android/app/src/main/java/com/whisk3d/Whisk3DActivity.java
-@@ -241,4 +241,16 @@
+@@ -241,4 +241,16 @@ public class Whisk3DActivity extends SDLActivity {
              if (v != null) v.vibrate(ms);
          } catch (Exception e) {}
      }
@@ -1914,9 +2435,11 @@
 +        }
 +    }
  }
+diff --git a/platform/android/build.gradle b/platform/android/build.gradle
+index 6e6576c..e0a9e9b 100644
 --- a/platform/android/build.gradle
 +++ b/platform/android/build.gradle
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,7 @@ buildscript {
      }
      dependencies {
          classpath 'com.android.tools.build:gradle:8.7.3'
@@ -1924,9 +2447,11 @@
      }
  }
  
+diff --git a/platform/symbian/group/Whisk3D.mmp b/platform/symbian/group/Whisk3D.mmp
+index 9497e5a..59d921c 100644
 --- a/platform/symbian/group/Whisk3D.mmp
 +++ b/platform/symbian/group/Whisk3D.mmp
-@@ -197,6 +197,9 @@
+@@ -197,6 +197,9 @@ SOURCE          BooleanMod.cpp // modificador booleano (C++03, compila en Symbia
  SOURCE          ScatterMod.cpp // modificador Scatter: copias de otros objetos sobre la malla (C++03)
  SOURCE          Decimate.cpp
  SOURCE          Wireframe.cpp
@@ -1936,6 +2461,8 @@
  SOURCEPATH      ..\..\..\main\edit
  SOURCE          RoutineEditor.cpp // validacion de las rutinas antes de dibujarlas (solo el editor)
  
+diff --git a/res/languages/es.txt b/res/languages/es.txt
+index c35c7d9..e2f2908 100644
 --- a/res/languages/es.txt
 +++ b/res/languages/es.txt
 @@ -53,6 +53,7 @@
@@ -1946,7 +2473,7 @@
  Animation Curves	Curvas de animación
  2D Cursor	Cursor 2D
  2D Editor	Editor 2D
-@@ -165,9 +166,21 @@
+@@ -165,9 +166,21 @@ Antialiasing	Antialiasing
  End Speed	Velocidad final
  FXAA Fast	FXAA rápido
  FXAA Quality	FXAA calidad
@@ -1968,7 +2495,7 @@
  Viewport antialiasing	Antialiasing 3D
  Any mode	Cualquier modo
  Any orientation	Todas
-@@ -2339,6 +2352,7 @@
+@@ -2339,6 +2352,7 @@ Waveform	Forma de onda
  Weight	Peso
  Weights	Pesos
  Weight Paint	Pintura de Pesos
@@ -1976,6 +2503,9 @@
  Whole word	Palabra completa
  Width	Ancho
  Width Type	Tipo de ancho
+diff --git a/res/python/bmesh.py b/res/python/bmesh.py
+new file mode 100644
+index 0000000..ee6e391
 --- /dev/null
 +++ b/res/python/bmesh.py
 @@ -0,0 +1,64 @@
@@ -2043,6 +2573,9 @@
 +
 +def __getattr__(name):
 +    raise AttributeError("bmesh.%s is not supported by Whisk3D" % name)
+diff --git a/res/python/bpy.py b/res/python/bpy.py
+new file mode 100644
+index 0000000..69de861
 --- /dev/null
 +++ b/res/python/bpy.py
 @@ -0,0 +1,446 @@
@@ -2492,6 +3025,9 @@
 +app = _Guard(_path="bpy.app", version=(4, 0, 0), version_string="4.0.0 (Whisk3D)")
 +
 +_build()
+diff --git a/res/python/mathutils.py b/res/python/mathutils.py
+new file mode 100644
+index 0000000..99da43e
 --- /dev/null
 +++ b/res/python/mathutils.py
 @@ -0,0 +1,108 @@
@@ -2603,6 +3139,9 @@
 +    def determinant(self):
 +        a, b, c = self.m[0][:3], self.m[1][:3], self.m[2][:3]
 +        return (a[0]*(b[1]*c[2]-b[2]*c[1]) - a[1]*(b[0]*c[2]-b[2]*c[0]) + a[2]*(b[0]*c[1]-b[1]*c[0]))
+diff --git a/res/python/w3d_run.py b/res/python/w3d_run.py
+new file mode 100644
+index 0000000..7884da8
 --- /dev/null
 +++ b/res/python/w3d_run.py
 @@ -0,0 +1,127 @@
@@ -2733,6 +3272,9 @@
 +    with open(sys.argv[2] + ".log", "w") as f:
 +        f.write(report)
 +    print(report)
+diff --git a/tools/tests/bpy_test.py b/tools/tests/bpy_test.py
+new file mode 100644
+index 0000000..aac0b6a
 --- /dev/null
 +++ b/tools/tests/bpy_test.py
 @@ -0,0 +1,81 @@
@@ -2817,9 +3359,12 @@
 +report, _ = run("while True:\n    pass\n")
 +assert "TimeoutError" in report, report
 +print("all bpy tests passed")
+diff --git a/tools/tests/simple_modifiers_test.cpp b/tools/tests/simple_modifiers_test.cpp
+new file mode 100644
+index 0000000..99a7cf5
 --- /dev/null
 +++ b/tools/tests/simple_modifiers_test.cpp
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,172 @@
 +// Standalone tests for edit/SimpleModifiers. No SDL or OpenGL needed. From the repo root:
 +//   g++ -std=c++03 -Ilibs/Whisk3DCore tools/tests/simple_modifiers_test.cpp
 +//       libs/Whisk3DCore/edit/SimpleModifiers.cpp libs/Whisk3DCore/math/Vector3.cpp -o /tmp/smt && /tmp/smt
@@ -2975,6 +3520,19 @@
 +        PolyMesh m = Cylinder(n, true); BevelModOptions o; BevelPoly(m, o); CHECK(m.F.size() == n + 2u);
 +        PolyMesh cup = Cylinder(n, false); o.width = 0.1f; BevelPoly(cup, o);
 +        CHECK(Aligned(cup) && cup.F.size() == 2u*n + 1u);
++    }
++    { // bevel limit: weight mode with no weights does nothing, "none" takes every edge
++        PolyMesh m = Cylinder(32, true); BevelModOptions o; o.width = 0.05f;
++        o.limit = 2; BevelPoly(m, o); CHECK(m.F.size() == 34u);
++        for (size_t f = 0; f < m.F.size(); f++)
++            if (m.F[f].size() == 32u)   // weight both cap rims
++                for (size_t c = 0; c < 32; c++) {
++                    const int a = m.F[f][c], b = m.F[f][(c+1) % 32];
++                    m.Eweight[std::make_pair(a < b ? a : b, a < b ? b : a)] = 0.5f;
++                }
++        BevelPoly(m, o); CHECK(Watertight(m) && Aligned(m) && m.F.size() == 98u);
++        PolyMesh all = Cylinder(8, true); o.limit = 1; BevelPoly(all, o);
++        CHECK(Watertight(all) && Aligned(all) && all.F.size() > 10u);
 +    }
 +    printf(failures ? "%d FAILED\n" : "all tests passed\n", failures);
 +    return failures ? 1 : 0;

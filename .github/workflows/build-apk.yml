@@ -29,6 +29,28 @@ jobs:
           else
             echo "::error::The patch does not match this version of the code. Nothing was built."; exit 1
           fi
+      - name: Fix getifaddrs for older Android
+        run: |
+          F=main/io/McpHttp.cpp
+          cat - "$F" > /tmp/McpHttp.cpp <<'EOF'
+          #if defined(__ANDROID__)
+          #include <ifaddrs.h>
+          #include <dlfcn.h>
+          #if __ANDROID_API__ < 24
+          static int getifaddrs(struct ifaddrs** out) {
+              typedef int (*Fn)(struct ifaddrs**);
+              Fn f = (Fn)dlsym(RTLD_DEFAULT, "getifaddrs");
+              return f ? f(out) : -1;
+          }
+          static void freeifaddrs(struct ifaddrs* list) {
+              typedef void (*Fn)(struct ifaddrs*);
+              Fn f = (Fn)dlsym(RTLD_DEFAULT, "freeifaddrs");
+              if (f) f(list);
+          }
+          #endif
+          #endif
+          EOF
+          cp /tmp/McpHttp.cpp "$F"
 
       - name: Test the new geometry code
         run: |

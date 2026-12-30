@@ -1,10 +1,21 @@
 diff --git a/docs/HANDOFF.md b/docs/HANDOFF.md
 new file mode 100644
-index 0000000..a146578
+index 0000000..59b292c
 --- /dev/null
 +++ b/docs/HANDOFF.md
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,202 @@
 +# Handoff: modifiers, Delete Faces thickness, Python scripts, torus, selectable
++
++## Index of everything added on top of the original source
++| Update | Contents | Section |
++|---|---|---|
++| 1 | modifiers, Delete Faces thickness, APK workflow | "What changed" |
++| 2 | bpy scripts (Chaquopy), torus, selectable, Copy to Selected | "Second update" |
++| 3 | New Collection, bevel limit/weight, shade tools | "Third update" |
++| 4 | scene access, UVs, FBX and script export | "Fourth update" |
++| 5 | edge picking, MCP over HTTP | "Fifth update", `PHASE1.md` |
++
++`whisk3d-changes.patch` holds all five against the original source. Apply with `patch -p1`.
 +
 +## How the app works
 +
@@ -165,6 +176,116 @@ index 0000000..a146578
 +- Not done: compile, link, APK build, any UI on screen, save / reload, undo.
 +
 +The patch is still ONE patch against the original source (first + second + third update).
++
++## Fourth update: bpy additions (on top of the third)
++
++Already existed: Chaquopy (CPython 3.11), IDE Run button, `bpy` / `bmesh` / `mathutils`, GLB/glTF/OBJ
++exporters, the app's own UV unwrap. None were replaced.
++
++Design: not a live binding. Before a run `W3dPython.cpp` writes the scene (OBJ) and mode/selection/output
++folder to `w3d_context.txt`. Python returns an OBJ plus `@BEVEL` / `@SOLIDIFY` / `@EXPORT` lines.
++
++- `res/python/w3d_ext.py` (new): scene snapshot, BEVEL/SOLIDIFY (native modifiers) and MIRROR (baked in
++  Python), `bpy.ops.uv.smart_project / unwrap / cube_project` (angle grouping + shelf packing, not LSCM,
++  no xatlas), edit-mode `extrude_region_move`, `export_scene.gltf / obj / fbx`, `wm.obj_export`.
++- `bmesh.ops`: extrude_face_region, translate, create_cube. `obj.data` UVs are `polygon.uvs`
++  (Blender's `uv_layers` is NOT implemented).
++- Console: a popup with the first 12 report lines after an error or `print()`.
++- Relative export paths go to `w3dFileSystem::GetDefaultOutputDir()`.
++
++Limits: existing objects are read in world space (location reads 0). Changing one imports a NEW copy;
++delete/rename of existing objects does not reach the app. FBX is script-only, has no textures and no
++BEVEL/SOLIDIFY. Not checked whether GLB/OBJ export includes modifier results.
++
++Tested on desktop Python: `tools/tests/bpy_test.py` passes; a one-off test covered context reading,
++smart_project range, extrude, request lines and FBX record offsets. FBX was NOT opened in any program.
++C++ changes (`W3dPython.cpp`) NOT compiled; nothing run on a device.
++
++## Fifth update: Phase 1 (edge picking, MCP on Android)
++See `docs/PHASE1.md` (audit, file list, MCP connection, build, checklist, limits).
++Also fixes box / circle select offset in viewports not at the top left.
++Tested: `tools/tests/phase1_test.cpp` (picking math and HTTP transport, real sockets on Linux).
++Editor-side C++ was NOT compiled or run; retro ports were not built.
+diff --git a/docs/PHASE1.md b/docs/PHASE1.md
+new file mode 100644
+index 0000000..2cd5c74
+--- /dev/null
++++ b/docs/PHASE1.md
+@@ -0,0 +1,74 @@
++# Phase 1: edge picking and MCP on Android
++
++## Audit
++- **Picking** (`main/ui/ViewPorts/Pick3D.cpp`, `EditPickIndex`): vertices, edges and faces are drawn as
++  color IDs and read back. Edges are 1 px lines after a polygon-offset depth pre-pass.
++  Likely cause of wrong edges (read from the code, not reproduced on a device): on 16/24-bit mobile
++  depth the tapped edge z-fights its own faces, loses pixels, and a neighbor wins. The touch radius was
++  a fixed 16 px at any DPI.
++- Projection is rebuilt for every pick from `CurrentLens()`; no stale cache found.
++- **Box / circle select**: `ProjectPoint` returns viewport-local coordinates, but `EditVisibleBuild`
++  subtracted the viewport origin again, shifting selection in viewports not at (0,0).
++- **Modifiers**: `Mesh::modifiers` stack; undoable add/remove/move through `UndoModAdd` etc.
++  Parameter edits and Apply use the same calls as the UI.
++- **PC MCP** (`main/test/W3dMcp.cpp`): stdio, built only with the test harness; Android excludes
++  `main/test`. So the Android server is a separate module and the PC one is untouched.
++
++## Plan (file by file)
++| File | Change |
++|---|---|
++| `main/ui/ViewPorts/EdgePick.h` (new) | pure math: near clip, projection, segment distance, ranking, ray/triangle |
++| `main/ui/ViewPorts/Pick3D.cpp` | CPU edge pick (retro platforms keep color ID), box select offset fix |
++| `main/ui/ViewPorts/ViewPort3D.cpp` | debug overlay + Overlays toggle |
++| `main/io/McpHttp.{h,cpp}` (new) | HTTP transport, bearer token, one request at a time |
++| `main/io/W3dMcpNet.{h,cpp}` (new) | MCP protocol and editor tools, run on the main thread |
++| `main/ui/ViewPorts/Properties.cpp` | Settings: MCP toggle, LAN toggle, info, pick radius |
++| `main/app/main.cpp` | poll the server each frame |
++| `tools/tests/phase1_test.cpp` (new) | tests for EdgePick.h and McpHttp |
++
++## MCP on Android (also works on Linux/macOS desktop builds)
++Settings > **MCP Server** (off on every launch). Then **MCP Address and Token** shows URL and token.
++Port 8765, Streamable HTTP at `POST /mcp`, bearer token always required, browser `Origin` rejected.
++Plain HTTP (no TLS): use LAN mode only on a network you trust.
++
++- USB (recommended): keep LAN off, run `adb forward tcp:8765 tcp:8765`, use `http://127.0.0.1:8765/mcp`.
++  `adb reverse` is the opposite direction (device to PC) and is not what you want here.
++- Wi-Fi: turn on **MCP on Local Network** and use the shown IP.
++
++```bash
++claude mcp add --transport http whisk3d http://127.0.0.1:8765/mcp --header "Authorization: Bearer TOKEN"
++curl -s http://127.0.0.1:8765/mcp -H "Authorization: Bearer TOKEN" \
++  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
++```
++Tools: see `kTools` in `W3dMcpNet.cpp`. Keep the app in the foreground: a paused app answers 503.
++
++## Build
++- Desktop: the usual CMake build (new files are picked up by the `main/` glob). `whisk3d --mcp` is unchanged.
++- Android: the usual Gradle build or the Build APK workflow. No new Gradle/NDK settings or
++  permissions (`INTERNET` was already declared; targetSdk 36, minSdk 24 for `getifaddrs`).
++- Module tests: command at the top of `tools/tests/phase1_test.cpp`.
++
++## Manual checklist (none of this has been run yet)
++Edge picking
++- [ ] Cube, edge mode: tap each visible edge, near its middle and near a corner.
++- [ ] Back edges are not picked; with X-Ray they are.
++- [ ] Dense sphere, both zoomed far and close; orthographic view; scaled and parented object.
++- [ ] Split view (viewport not at the top left): tap, box select, circle select.
++- [ ] Overlays > Edge Pick Debug shows candidates; change Edge Pick Radius.
++
++MCP
++- [ ] Wrong token gives 401. Toggle off closes the port.
++- [ ] `scene_get`, `object_add`, `object_transform`, `mode_set`, `edit_select`, `edit_extrude`.
++- [ ] `modifier_add` / `set` / `apply` / `remove`, `project_save` / `open`.
++
++Undo safety
++- [ ] After each MCP change, Ctrl+Z restores it and Ctrl+Y redoes it.
++- [ ] `modifier_set` adds no undo step (same as the sliders); check what Apply does.
++- [ ] Calls during a drag are refused.
++
++## Limits
++- Vertex and face picking still use color IDs. Retro ports keep color IDs for edges too.
++- Occlusion only considers the mesh being edited, as before. It costs candidates x triangles per tap.
++- The pick radius and MCP switches are not saved to `config.ini`.
++- The network server has fewer tools than the PC one (no screenshot, no 600+ commands).
++- No MCP on Windows through HTTP (stdio `--mcp` still works). New labels are not translated.
 diff --git a/libs/Whisk3DCore/edit/MeshEdit.cpp b/libs/Whisk3DCore/edit/MeshEdit.cpp
 index 2bf5270..56cac94 100644
 --- a/libs/Whisk3DCore/edit/MeshEdit.cpp
@@ -1343,6 +1464,29 @@ index 20986f5..cf0311c 100644
      else { vertexSize = 0; facesSize = 0; } // no es una primitiva conocida
  
      MaterialGroup g;
+diff --git a/main/app/main.cpp b/main/app/main.cpp
+index a77f72a..acaac20 100644
+--- a/main/app/main.cpp
++++ b/main/app/main.cpp
+@@ -18,6 +18,8 @@
+ #include "W3dLang.h"   // config.start: "idioma = es" fuerza el idioma por encima del SO
+ #include "test/W3dScript.h" // modo test: whisk3d --script <ruta>
+ #include "test/W3dMcp.h"
++#include "io/McpHttp.h"
++#include "io/W3dMcpNet.h"
+ #ifdef W3D_MCP
+ #include "test/W3dHistory.h"   // la grabadora de pasos (W3D_HISTORY=<ruta>)
+ #endif    // whisk3d --mcp: el editor atiende a una IA (Model Context Protocol, solo en la PC)
+@@ -1036,6 +1038,9 @@ static void ProcessEvent(SDL_Event& e) {
+ // con el proyecto ya dibujado una vez (la vista del render, el contexto y el tamanio de la ventana ya estan)
+ static int g_renderAtStart = 0, g_renderAtStartFrames = 0;
+ static void MainLoopFrame() {
++#ifdef W3D_MCPHTTP
++    W3dMcpNetPoll();   // MCP over HTTP (off unless enabled in Settings)
++#endif
+ #ifdef W3D_MCP
+     W3dHistoryFrame();   // la grabadora de pasos: lo que cambio (sin W3D_HISTORY no hace nada)
+     // el MCP (--mcp): los pedidos de la IA se atienden aca, entre cuadros. Si el cliente se va, el editor se cierra
 diff --git a/main/io/CompileGame.cpp b/main/io/CompileGame.cpp
 index 1c863b7..33cb5ac 100644
 --- a/main/io/CompileGame.cpp
@@ -1355,6 +1499,237 @@ index 1c863b7..33cb5ac 100644
      "${CORE}/edit/BooleanMod.cpp",        // BooleanPoly: el modificador booleano de Mesh_ApplyStack
      "${CORE}/edit/ScatterMod.cpp",        // W3dScatterRun: el modificador Scatter (copias de otros objetos sobre la malla)
      "${CORE}/edit/Decimate.cpp",
+diff --git a/main/io/McpHttp.cpp b/main/io/McpHttp.cpp
+new file mode 100644
+index 0000000..f7829bc
+--- /dev/null
++++ b/main/io/McpHttp.cpp
+@@ -0,0 +1,199 @@
++#include "io/McpHttp.h"
++#ifdef W3D_MCPHTTP
++#include <arpa/inet.h>
++#include <ifaddrs.h>
++#include <netinet/in.h>
++#include <pthread.h>
++#include <sys/select.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#ifndef MSG_NOSIGNAL
++#define MSG_NOSIGNAL 0
++#endif
++
++enum { IDLE, PENDING, RUNNING, DONE };
++static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t gCond = PTHREAD_COND_INITIALIZER;
++static pthread_t gThread;
++static int gListen = -1, gState = IDLE;
++static volatile bool gStop = false;
++static std::string gToken, gRequest, gReply;
++static void (*gWake)() = 0;
++
++static void Respond(int fd, const char* status, const std::string& body) {
++    char head[200];
++    snprintf(head, sizeof(head), "HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: %lu\r\n"
++             "Connection: close\r\n\r\n", status, (unsigned long)body.size());
++    const std::string out = head + body;
++    for (size_t at = 0; at < out.size();) {
++        const ssize_t n = send(fd, out.data() + at, out.size() - at, MSG_NOSIGNAL);
++        if (n <= 0) return;
++        at += (size_t)n;
++    }
++}
++
++static std::string Header(const std::string& head, const char* name) {   // head is lower case
++    const size_t at = head.find(std::string("\r\n") + name + ":");
++    if (at == std::string::npos) return std::string();
++    size_t a = at + strlen(name) + 3;
++    const size_t b = head.find("\r\n", a);
++    while (a < b && head[a] == ' ') a++;
++    return head.substr(a, b - a);
++}
++
++static void Serve(int fd) {
++    timeval tv = { 5, 0 };
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    std::string data;
++    char buf[4096];
++    size_t headEnd = std::string::npos, length = 0;
++    const time_t deadline = time(0) + 10;
++    while (!gStop && time(0) <= deadline) {
++        const ssize_t n = recv(fd, buf, sizeof(buf), 0);
++        if (n <= 0) return;
++        data.append(buf, (size_t)n);
++        if (headEnd == std::string::npos) {
++            headEnd = data.find("\r\n\r\n");
++            if (headEnd == std::string::npos) { if (data.size() > 16384) return; continue; }
++            std::string low = data.substr(0, headEnd + 2);
++            for (size_t i = 0; i < low.size(); i++) if (low[i] >= 'A' && low[i] <= 'Z') low[i] += 32;
++            // the token is case sensitive: take it from the original text at the same offsets
++            const std::string want = "bearer " + gToken;
++            std::string auth = Header(low, "authorization");
++            const size_t at = low.find("\r\nauthorization:");
++            if (at != std::string::npos) {
++                const size_t a = low.find(auth, at + 16);
++                auth = data.substr(a, auth.size());
++                if (auth.size() > 7) auth.replace(0, 7, "bearer ");
++            }
++            if (!Header(low, "origin").empty()) { Respond(fd, "403 Forbidden", ""); return; }   // no browsers
++            if (auth != want) { Respond(fd, "401 Unauthorized", ""); return; }
++            if (data.compare(0, 10, "POST /mcp ") != 0) { Respond(fd, "405 Method Not Allowed", ""); return; }
++            const long len = atol(Header(low, "content-length").c_str());
++            if (len <= 0 || len > 1024 * 1024) { Respond(fd, "400 Bad Request", ""); return; }
++            length = (size_t)len;
++        }
++        if (data.size() >= headEnd + 4 + length) break;
++    }
++    if (headEnd == std::string::npos || data.size() < headEnd + 4 + length) return;
++
++    pthread_mutex_lock(&gLock);
++    gRequest = data.substr(headEnd + 4, length);
++    gState = PENDING;
++    pthread_mutex_unlock(&gLock);
++    if (gWake) gWake();
++    pthread_mutex_lock(&gLock);
++    timespec until;
++    until.tv_sec = time(0) + 20; until.tv_nsec = 0;
++    bool late = false;
++    while (gState != DONE && !gStop) {
++        if (gState == PENDING && time(0) >= until.tv_sec) { late = true; break; }
++        timespec step; step.tv_sec = time(0) + 1; step.tv_nsec = 0;
++        pthread_cond_timedwait(&gCond, &gLock, &step);
++    }
++    const bool done = gState == DONE;
++    const std::string reply = gReply;
++    gState = IDLE;               // a late request is dropped, never run afterwards
++    pthread_mutex_unlock(&gLock);
++    if (done) Respond(fd, reply.empty() ? "202 Accepted" : "200 OK", reply);
++    else if (late) Respond(fd, "503 Service Unavailable", "");
++}
++
++static void* Loop(void*) {
++    while (!gStop) {
++        fd_set set; FD_ZERO(&set); FD_SET(gListen, &set);
++        timeval tv = { 0, 200000 };
++        if (select(gListen + 1, &set, 0, 0, &tv) <= 0) continue;
++        const int fd = accept(gListen, 0, 0);
++        if (fd < 0) continue;
++        Serve(fd);
++        close(fd);
++    }
++    return 0;
++}
++
++bool McpHttpStart(bool lan, int port, const std::string& token, void (*wake)(), std::string& error) {
++    McpHttpStop();
++    if (token.empty()) { error = "no token"; return false; }
++    gListen = socket(AF_INET, SOCK_STREAM, 0);
++    int on = 1;
++    setsockopt(gListen, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
++    sockaddr_in a;
++    memset(&a, 0, sizeof(a));
++    a.sin_family = AF_INET;
++    a.sin_port = htons((unsigned short)port);
++    a.sin_addr.s_addr = htonl(lan ? INADDR_ANY : INADDR_LOOPBACK);
++    if (gListen < 0 || bind(gListen, (sockaddr*)&a, sizeof(a)) != 0 || listen(gListen, 4) != 0) {
++        error = "port is busy or networking is not allowed";
++        if (gListen >= 0) close(gListen);
++        gListen = -1;
++        return false;
++    }
++    gToken = token; gWake = wake; gStop = false; gState = IDLE;
++    if (pthread_create(&gThread, 0, Loop, 0) != 0) { close(gListen); gListen = -1; error = "no thread"; return false; }
++    return true;
++}
++
++void McpHttpStop() {
++    if (gListen < 0) return;
++    gStop = true;
++    pthread_mutex_lock(&gLock); pthread_cond_broadcast(&gCond); pthread_mutex_unlock(&gLock);
++    pthread_join(gThread, 0);
++    close(gListen);
++    gListen = -1; gState = IDLE;
++}
++
++bool McpHttpRunning() { return gListen >= 0; }
++
++void McpHttpPoll(McpHandler handler) {
++    if (gListen < 0) return;
++    pthread_mutex_lock(&gLock);
++    if (gState != PENDING) { pthread_mutex_unlock(&gLock); return; }
++    gState = RUNNING;
++    const std::string request = gRequest;
++    pthread_mutex_unlock(&gLock);
++    const std::string reply = handler(request);
++    pthread_mutex_lock(&gLock);
++    gReply = reply; gState = DONE;
++    pthread_cond_broadcast(&gCond);
++    pthread_mutex_unlock(&gLock);
++}
++
++std::string McpHttpNewToken() {
++    unsigned char raw[16];
++    FILE* f = fopen("/dev/urandom", "rb");
++    if (!f) return std::string();
++    const bool ok = fread(raw, 1, sizeof(raw), f) == sizeof(raw);
++    fclose(f);
++    if (!ok) return std::string();
++    std::string t;
++    for (int i = 0; i < 16; i++) { char h[3]; snprintf(h, sizeof(h), "%02x", raw[i]); t += h; }
++    return t;
++}
++
++std::vector<std::string> McpHttpLocalIps() {
++    std::vector<std::string> out;
++    ifaddrs* list = 0;
++    if (getifaddrs(&list) != 0) return out;
++    for (ifaddrs* i = list; i; i = i->ifa_next) {
++        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
++        char text[INET_ADDRSTRLEN];
++        inet_ntop(AF_INET, &((sockaddr_in*)i->ifa_addr)->sin_addr, text, sizeof(text));
++        if (strncmp(text, "127.", 4) != 0) out.push_back(text);
++    }
++    freeifaddrs(list);
++    return out;
++}
++#else
++bool McpHttpStart(bool, int, const std::string&, void (*)(), std::string& error) { error = "not available on this system"; return false; }
++void McpHttpStop() {}
++bool McpHttpRunning() { return false; }
++void McpHttpPoll(McpHandler) {}
++std::string McpHttpNewToken() { return std::string(); }
++std::vector<std::string> McpHttpLocalIps() { return std::vector<std::string>(); }
++#endif
+diff --git a/main/io/McpHttp.h b/main/io/McpHttp.h
+new file mode 100644
+index 0000000..2d2aebd
+--- /dev/null
++++ b/main/io/McpHttp.h
+@@ -0,0 +1,20 @@
++#ifndef W3D_MCPHTTP_H
++#define W3D_MCPHTTP_H
++// Minimal Streamable HTTP transport for MCP (POSIX sockets). No editor dependencies.
++#include <string>
++#include <vector>
++
++#if (defined(__ANDROID__) || defined(__linux__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
++#define W3D_MCPHTTP 1
++#endif
++
++// returns the JSON reply, or "" for a notification
++typedef std::string (*McpHandler)(const std::string& body);
++
++bool McpHttpStart(bool lan, int port, const std::string& token, void (*wake)(), std::string& error);
++void McpHttpStop();
++bool McpHttpRunning();
++void McpHttpPoll(McpHandler handler);          // call from the main thread
++std::string McpHttpNewToken();                 // "" if no random source
++std::vector<std::string> McpHttpLocalIps();    // non loopback IPv4
++#endif
 diff --git a/main/io/SaveW3D.cpp b/main/io/SaveW3D.cpp
 index 75baf72..1701e55 100644
 --- a/main/io/SaveW3D.cpp
@@ -1416,12 +1791,360 @@ index 75baf72..1701e55 100644
          } else if (md->type == ModifierType::Wireframe) {
              const WireframeOptions& w = md->wireframe;
              s += ", \"thickness\": "; JNum(s, w.thickness);
+diff --git a/main/io/W3dMcpNet.cpp b/main/io/W3dMcpNet.cpp
+new file mode 100644
+index 0000000..25e16a7
+--- /dev/null
++++ b/main/io/W3dMcpNet.cpp
+@@ -0,0 +1,328 @@
++#include "io/W3dMcpNet.h"
++#include "io/McpHttp.h"
++#ifdef W3D_MCPHTTP
++#include <SDL2/SDL.h>
++#include <cstdio>
++#include <string>
++
++#include "io/JsonW3d.h"
++#include "io/SaveW3D.h"
++#include "io/w3dFilesystem.h"
++#include "objects/Objects.h"
++#include "objects/Mesh.h"
++#include "objects/EditMesh.h"
++#include "objects/ObjectMode.h"
++#include "edit/Modifier.h"
++#include "undo/Undo.h"
++#include "base/W3dInteractionState.h"
++#include "ViewPorts/LayoutInput.h"
++#include "ViewPorts/Notifications.h"
++#include "ViewPorts/PopUp/ConfirmPopup.h"
++
++extern bool g_redraw;
++void AddCube(); void AddPlane(); void AddCircle(); void AddUVSphere(); void AddCone(); void AddCylinder();
++bool LayoutToggleEditMode(); void LayoutSetSelMode(int); void LayoutExtrudeFaces();
++void EditXformNumValue(float v, bool fromPointer); void EditXformConfirm(); bool EditXformActive();
++void OpenProjectNow(const std::string& path);
++
++bool g_mcpNetOn = false, g_mcpNetLan = false;     // never saved: off on every launch
++static std::string gToken;
++static const int PORT = 8765;
++
++static void Wake() {
++    static Uint32 type = SDL_RegisterEvents(1);
++    if (type == (Uint32)-1) return;
++    SDL_Event e; SDL_zero(e); e.type = type; SDL_PushEvent(&e);
++}
++
++void W3dMcpNetInfo() {
++    std::string text = "MCP server: off";
++    if (McpHttpRunning()) {
++        std::string ip = "127.0.0.1";
++        const std::vector<std::string> ips = McpHttpLocalIps();
++        if (g_mcpNetLan && !ips.empty()) ip = ips[0];
++        char url[120];
++        snprintf(url, sizeof(url), "http://%s:%d/mcp", ip.c_str(), PORT);
++        text = std::string(g_mcpNetLan ? "MCP on (local network)\n" : "MCP on (this device / adb only)\n") +
++               url + "\nToken: " + gToken;
++    }
++    if (!confirmPopup) confirmPopup = new ConfirmPopup();
++    confirmPopup->Open(text, NULL);
++}
++
++void W3dMcpNetToggle() {
++    McpHttpStop();
++    if (!g_mcpNetOn) { Notify("MCP server off", false); g_redraw = true; return; }
++    if (gToken.empty()) gToken = McpHttpNewToken();
++    std::string error;
++    if (!McpHttpStart(g_mcpNetLan, PORT, gToken, Wake, error)) {
++        g_mcpNetOn = false;
++        Notify("MCP: " + error, true);
++    } else W3dMcpNetInfo();
++    g_redraw = true;
++}
++
++// ---- tools -----------------------------------------------------------------
++static const JVal* Field(const JVal* o, const char* k) {
++    if (!o || o->type != 4) return NULL;
++    std::map<std::string, JVal*>::const_iterator it = o->obj.find(k);
++    return it == o->obj.end() ? NULL : it->second;
++}
++static std::string Str(const JVal* o, const char* k) { const JVal* v = Field(o, k); return v && v->type == 2 ? v->str : std::string(); }
++static bool Num(const JVal* o, const char* k, float& out) { const JVal* v = Field(o, k); if (!v || v->type != 1) return false; out = (float)v->num; return true; }
++static bool Vec(const JVal* o, const char* k, float out[3]) {
++    const JVal* v = Field(o, k);
++    if (!v) return false;
++    if (v->nums.size() == 3) { for (int i = 0; i < 3; i++) out[i] = v->nums[i]; return true; }
++    if (v->list.size() != 3) return false;
++    for (int i = 0; i < 3; i++) out[i] = (float)v->list[i]->num;
++    return true;
++}
++static std::string Esc(const std::string& s) {
++    std::string o = "\"";
++    for (size_t i = 0; i < s.size(); i++) {
++        const unsigned char c = s[i];
++        if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
++        else if (c < 32) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
++        else o += (char)c;
++    }
++    return o + "\"";
++}
++
++static Object* Find(Object* o, const std::string& name) {
++    if (!o) return NULL;
++    if (o != SceneCollection && o->name == name) return o;
++    for (size_t i = 0; i < o->Childrens.size(); i++)
++        if (Object* f = Find(o->Childrens[i], name)) return f;
++    return NULL;
++}
++static void Tree(Object* o, int depth, std::string& out) {
++    if (!o) return;
++    if (o != SceneCollection) {
++        char line[220];
++        snprintf(line, sizeof(line), "%*s%s%s%s pos %g %g %g scale %g %g %g\n", depth * 2, "", o->name.c_str(),
++                 o->getType() == ObjectType::mesh ? " [mesh]" : "", o == ActiveObj ? " *active" : "",
++                 o->pos.x, o->pos.z, o->pos.y, o->scale.x, o->scale.y, o->scale.z);
++        out += line;
++    }
++    for (size_t i = 0; i < o->Childrens.size(); i++) Tree(o->Childrens[i], o == SceneCollection ? depth : depth + 1, out);
++}
++static Mesh* ActiveMesh() { return ActiveObj && ActiveObj->getType() == ObjectType::mesh ? (Mesh*)ActiveObj : NULL; }
++static std::string Modifiers(Mesh* m) {
++    std::string out;
++    for (size_t i = 0; i < m->modifiers.size(); i++) {
++        char line[160];
++        snprintf(line, sizeof(line), "%d %s%s\n", (int)i, m->modifiers[i]->name.c_str(), (int)i == m->activeModifier ? " *active" : "");
++        out += line;
++    }
++    return out.empty() ? "no modifiers" : out;
++}
++
++static bool Call(const std::string& name, const JVal* a, std::string& out) {
++    if (name == "scene_get") {
++        Tree(SceneCollection, 0, out);
++        out += InteractionMode == EditMode ? "mode: edit" : "mode: object";
++        return true;
++    }
++    if (EditXformActive()) { out = "the user is in the middle of a transform; try again"; return false; }
++    if (name == "undo") { UndoUndo(); out = "undone"; return true; }
++    if (name == "redo") { UndoRedo(); out = "redone"; return true; }
++    if (name == "object_add") {
++        if (InteractionMode != ObjectMode) { out = "needs object mode"; return false; }
++        const std::string t = Str(a, "type");
++        if (t == "cube") AddCube(); else if (t == "plane") AddPlane(); else if (t == "circle") AddCircle();
++        else if (t == "uvsphere") AddUVSphere(); else if (t == "cone") AddCone(); else if (t == "cylinder") AddCylinder();
++        else { out = "unknown type"; return false; }
++        out = ActiveObj ? "added " + ActiveObj->name : "added";
++        return true;
++    }
++    if (name == "object_select") {
++        if (InteractionMode != ObjectMode) { out = "needs object mode"; return false; }
++        Object* o = Find(SceneCollection, Str(a, "name"));
++        if (!o) { out = "no such object"; return false; }
++        UndoCaptureSelection(); DeselectAll(); o->Select();
++        out = "selected " + o->name;
++        return true;
++    }
++    if (name == "object_transform") {
++        if (InteractionMode != ObjectMode) { out = "needs object mode"; return false; }
++        Object* o = ActiveObj;
++        if (!o) { out = "no active object"; return false; }
++        float p[3], r[3], s[3];
++        const bool hp = Vec(a, "position", p), hr = Vec(a, "rotation", r), hs = Vec(a, "scale", s);
++        if (!hp && !hr && !hs) { out = "give position, rotation or scale"; return false; }
++        UndoTransformStartObj(o);
++        if (hp) o->pos = Vector3(p[0], p[2], p[1]);     // Z up, like the Properties panel
++        if (hr) o->SetRotEuler(Vector3(r[0], r[1], r[2]));
++        if (hs) o->scale = Vector3(s[0], s[1], s[2]);
++        UndoTransformConfirm();
++        { extern bool g_objectsMoved; g_objectsMoved = true; }
++        out = "transformed " + o->name;
++        return true;
++    }
++    if (name == "object_delete") {
++        if (InteractionMode != ObjectMode) { out = "needs object mode"; return false; }
++        Remove(false); out = "deleted the selection";
++        return true;
++    }
++    if (name == "mode_set") {
++        const bool edit = Str(a, "mode") == "edit";
++        if (edit != (InteractionMode == EditMode)) LayoutToggleEditMode();
++        if (edit != (InteractionMode == EditMode)) { out = "could not change mode (is a mesh active?)"; return false; }
++        out = edit ? "edit mode" : "object mode";
++        return true;
++    }
++    if (name == "edit_select") {
++        if (InteractionMode != EditMode || !g_editMesh) { out = "needs edit mode"; return false; }
++        const std::string m = Str(a, "type");
++        const int mode = m == "vertex" ? SelVertex : m == "edge" ? SelEdge : m == "face" ? SelFace : -1;
++        if (mode < 0) { out = "type is vertex, edge or face"; return false; }
++        LayoutSetSelMode(mode);
++        Mesh* mesh = (Mesh*)g_editMesh;
++        mesh->EnsureEdit();
++        EditMesh* e = mesh->edit;
++        if (!e) { out = "no edit data"; return false; }
++        const int count = mode == SelFace ? e->NumFaces() : mode == SelEdge ? e->NumEdges() : e->NumVerts();
++        const JVal* list = Field(a, "indices");
++        std::vector<int> ids;
++        if (list) {
++            for (size_t i = 0; i < list->nums.size(); i++) ids.push_back((int)list->nums[i]);
++            for (size_t i = 0; i < list->list.size(); i++) ids.push_back((int)list->list[i]->num);
++        }
++        for (size_t i = 0; i < ids.size(); i++)
++            if (ids[i] < 0 || ids[i] >= count) { out = "index out of range"; return false; }
++        UndoCaptureSelectionEdit(mesh);
++        e->SelectAll(false);
++        std::vector<char> seen(count, 0);
++        for (size_t i = 0; i < ids.size(); i++) {
++            if (seen[ids[i]]++) continue;
++            if (mode == SelFace) e->ToggleFace(ids[i], false);
++            else if (mode == SelEdge) e->ToggleEdge(ids[i], false);
++            else e->ToggleVert(ids[i], false);
++        }
++        char b[80]; snprintf(b, sizeof(b), "selected %d of %d", (int)ids.size(), count); out = b;
++        return true;
++    }
++    if (name == "edit_extrude") {
++        float d = 0.0f;
++        if (InteractionMode != EditMode || !Num(a, "distance", d)) { out = "needs edit mode and distance"; return false; }
++        LayoutExtrudeFaces();
++        if (!EditXformActive()) { out = "nothing to extrude (select faces)"; return false; }
++        EditXformNumValue(d, false);
++        EditXformConfirm();
++        out = "extruded";
++        return true;
++    }
++    Mesh* m = ActiveMesh();
++    if (name.compare(0, 9, "modifier_") == 0) {
++        if (!m) { out = "the active object is not a mesh"; return false; }
++        if (name == "modifier_list") { out = Modifiers(m); return true; }
++        if (name == "modifier_add") {
++            const std::string t = Str(a, "type");
++            const int type = t == "mirror" ? ModifierType::Mirror : t == "subsurf" ? ModifierType::SubdivisionSurface :
++                             t == "array" ? ModifierType::Array : t == "bevel" ? ModifierType::Bevel :
++                             t == "solidify" ? ModifierType::Solidify : -1;
++            if (type < 0) { out = "type is mirror, subsurf, array, bevel or solidify"; return false; }
++            UndoModAdd(m, type);
++            m->GenerateMeshModified();
++            out = Modifiers(m);
++            return true;
++        }
++        float index = -1;
++        if (Num(a, "index", index)) {
++            if (index < 0 || index >= (float)m->modifiers.size()) { out = "no such modifier"; return false; }
++            m->activeModifier = (int)index;
++        }
++        if (m->activeModifier < 0 || m->activeModifier >= (int)m->modifiers.size()) { out = "no modifier"; return false; }
++        if (name == "modifier_remove") UndoModRemove(m);
++        else if (name == "modifier_apply") {
++            if (InteractionMode != ObjectMode) { out = "needs object mode"; return false; }
++            m->ApplyActiveModifier();
++        } else if (name == "modifier_set") {   // same as dragging the card's fields: no undo step
++            Modifier* md = m->modifiers[m->activeModifier];
++            float v;
++            if (md->type == ModifierType::Bevel) {
++                if (Num(a, "width", v)) md->bevel.width = v < 0 ? 0 : v;
++                if (Num(a, "segments", v)) md->bevel.segments = v < 1 ? 1 : v > 12 ? 12 : v;
++            } else if (md->type == ModifierType::Solidify) {
++                if (Num(a, "thickness", v)) md->solidify.thickness = v;
++            } else if (md->type == ModifierType::SubdivisionSurface) {
++                if (Num(a, "levels", v)) md->subLevel = v < 0 ? 0 : v > 4 ? 4 : v;
++            } else { out = "this modifier has no settable fields here"; return false; }
++        } else { out = "unknown tool"; return false; }
++        m->GenerateMeshModified();
++        out = Modifiers(m);
++        return true;
++    }
++    if (name == "project_save" || name == "project_open") {
++        const std::string file = Str(a, "file");     // a bare name, inside the app's output folder
++        if (file.size() < 5 || file.find_first_of("/\\") != std::string::npos || file.substr(file.size() - 4) != ".w3d") {
++            out = "file must be a name ending in .w3d"; return false;
++        }
++        const std::string path = w3dFileSystem::GetDefaultOutputDir() + "/" + file;
++        if (name == "project_save") { if (!SaveW3D(path)) { out = "could not save"; return false; } out = "saved " + path; }
++        else {
++            if (!w3dFileSystem::FileExists(path)) { out = "file not found"; return false; }
++            const JVal* d = Field(a, "discard");
++            if (!d || d->type != 3 || !d->b) { out = "opening discards unsaved changes: pass discard=true"; return false; }
++            OpenProjectNow(path); out = "opened " + path + " (unsaved changes were discarded)";
++        }
++        return true;
++    }
++    out = "unknown tool";
++    return false;
++}
++
++static const char* kTools[][3] = {   // name, description, properties
++    {"scene_get", "Object tree and mode. Coordinates are Z up.", ""},
++    {"object_add", "Add a primitive: cube, plane, circle, uvsphere, cone, cylinder", "\"type\":{\"type\":\"string\"}"},
++    {"object_select", "Select one object by name", "\"name\":{\"type\":\"string\"}"},
++    {"object_transform", "Set the active object's position, rotation (degrees) or scale", "\"position\":{\"type\":\"array\"},\"rotation\":{\"type\":\"array\"},\"scale\":{\"type\":\"array\"}"},
++    {"object_delete", "Delete the selected objects (undoable)", ""},
++    {"mode_set", "object or edit", "\"mode\":{\"type\":\"string\"}"},
++    {"edit_select", "Edit mode: replace the selection. type vertex, edge or face", "\"type\":{\"type\":\"string\"},\"indices\":{\"type\":\"array\"}"},
++    {"edit_extrude", "Edit mode: extrude the selected faces", "\"distance\":{\"type\":\"number\"}"},
++    {"modifier_list", "Modifiers of the active mesh", ""},
++    {"modifier_add", "mirror, subsurf, array, bevel or solidify (undoable)", "\"type\":{\"type\":\"string\"}"},
++    {"modifier_set", "Set width/segments (bevel), thickness (solidify), levels (subsurf)", "\"index\":{\"type\":\"integer\"},\"width\":{\"type\":\"number\"},\"segments\":{\"type\":\"integer\"},\"thickness\":{\"type\":\"number\"},\"levels\":{\"type\":\"integer\"}"},
++    {"modifier_remove", "Remove a modifier (undoable)", "\"index\":{\"type\":\"integer\"}"},
++    {"modifier_apply", "Apply a modifier, like the Apply button", "\"index\":{\"type\":\"integer\"}"},
++    {"undo", "Ctrl+Z", ""}, {"redo", "Ctrl+Y", ""},
++    {"project_save", "Save as a .w3d in the output folder", "\"file\":{\"type\":\"string\"}"},
++    {"project_open", "Open a .w3d from the output folder", "\"file\":{\"type\":\"string\"},\"discard\":{\"type\":\"boolean\"}"},
++};
++
++static std::string Handle(const std::string& body) {
++    JParser parser(body.data(), body.size());
++    JVal* msg = parser.Value();
++    std::string reply;
++    const JVal* idv = Field(msg, "id");
++    std::string id = "null";
++    if (idv && idv->type == 2) id = Esc(idv->str);
++    else if (idv && idv->type == 1) { char b[32]; snprintf(b, sizeof(b), "%.0f", idv->num); id = b; }
++    const std::string method = Str(msg, "method"), head = "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",";
++    const JVal* params = Field(msg, "params");
++    if (parser.error || msg->type != 4) reply = head + "\"error\":{\"code\":-32700,\"message\":\"bad JSON\"}}";
++    else if (!idv) reply = "";   // notification
++    else if (method == "initialize")
++        reply = head + "\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},"
++                       "\"serverInfo\":{\"name\":\"whisk3d-net\",\"version\":\"1\"}}}";
++    else if (method == "ping") reply = head + "\"result\":{}}";
++    else if (method == "tools/list") {
++        std::string list;
++        for (size_t i = 0; i < sizeof(kTools) / sizeof(kTools[0]); i++)
++            list += std::string(i ? "," : "") + "{\"name\":\"" + kTools[i][0] + "\",\"description\":" + Esc(kTools[i][1]) +
++                    ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" + kTools[i][2] + "}}}";
++        reply = head + "\"result\":{\"tools\":[" + list + "]}}";
++    } else if (method == "tools/call") {
++        std::string text;
++        const bool ok = Call(Str(params, "name"), Field(params, "arguments"), text);
++        g_redraw = true;
++        reply = head + "\"result\":{\"content\":[{\"type\":\"text\",\"text\":" + Esc(text) + "}],\"isError\":" + (ok ? "false" : "true") + "}}";
++    } else reply = head + "\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}";
++    delete msg;
++    return reply;
++}
++
++void W3dMcpNetPoll() { McpHttpPoll(Handle); }
++#endif // W3D_MCPHTTP
+diff --git a/main/io/W3dMcpNet.h b/main/io/W3dMcpNet.h
+new file mode 100644
+index 0000000..eb7b772
+--- /dev/null
++++ b/main/io/W3dMcpNet.h
+@@ -0,0 +1,8 @@
++#ifndef W3D_MCPNET_H
++#define W3D_MCPNET_H
++// MCP over HTTP for Android and desktop, opt-in from Settings. PC "--mcp" (stdio) is separate.
++void W3dMcpNetToggle();     // applies g_mcpNetOn / g_mcpNetLan
++void W3dMcpNetInfo();       // shows address, port and token
++void W3dMcpNetPoll();       // once per frame
++extern bool g_mcpNetOn, g_mcpNetLan;
++#endif
 diff --git a/main/io/W3dPython.cpp b/main/io/W3dPython.cpp
 new file mode 100644
-index 0000000..156249b
+index 0000000..656ab47
 --- /dev/null
 +++ b/main/io/W3dPython.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,197 @@
 +#include "io/W3dPython.h"
 +
 +#include <SDL2/SDL.h>
@@ -1432,6 +2155,13 @@ index 0000000..156249b
 +#include <sstream>
 +
 +#include "importers/import_obj.h"
++#include "importers/export_gltf.h"
++#include "objects/Objects.h"
++#include "objects/Mesh.h"
++#include "edit/Modifier.h"
++#include "base/W3dInteractionState.h"
++#include "io/w3dFilesystem.h"
++#include <set>
 +#include "ViewPorts/Notifications.h"
 +#include "ViewPorts/PopUp/ConfirmPopup.h"
 +#include "W3dLang.h"
@@ -1500,9 +2230,79 @@ index 0000000..156249b
 +#endif
 +}
 +
++static void CollectMeshes(Object* o, std::vector<Mesh*>& out) {
++    if (!o) return;
++    if (o->getType() == ObjectType::mesh) out.push_back((Mesh*)o);
++    for (size_t i = 0; i < o->Childrens.size(); i++) CollectMeshes(o->Childrens[i], out);
++}
++
++// what the script can read: the scene as OBJ, plus mode, selection and where relative exports go
++static void WriteContext(const std::string& folder) {
++    remove((folder + "w3d_scene.obj").c_str());
++    std::vector<Mesh*> meshes;
++    CollectMeshes(SceneCollection, meshes);
++    if (!meshes.empty()) ExportOBJ(folder + "w3d_scene.obj", false, false, true);
++    std::ofstream f((folder + "w3d_context.txt").c_str(), std::ios::binary);
++    f << "mode " << (InteractionMode == EditMode ? "EDIT" : "OBJECT") << "\n";
++    f << "outdir " << w3dFileSystem::GetDefaultOutputDir() << "\n";
++    if (ActiveObj) f << "active " << ActiveObj->name << "\n";
++    for (size_t i = 0; i < ObjSelects.size(); i++)
++        if (ObjSelects[i]) f << "selected " << ObjSelects[i]->name << "\n";
++}
++
++// "@BEVEL name ..." / "@SOLIDIFY name ..." add real modifiers to the imported meshes; "@EXPORT fmt sel path" runs after
++static void ApplyRequests(const std::string& report, const std::vector<Mesh*>& added) {
++    std::istringstream lines(report);
++    std::string line;
++    while (std::getline(lines, line)) {
++        std::vector<std::string> p;
++        std::istringstream fields(line);
++        std::string field;
++        while (std::getline(fields, field, '\t')) p.push_back(field);
++        if (p.empty()) continue;
++        if (p[0] == "@EXPORT" && p.size() == 4) {
++            const bool sel = p[2] == "1";
++            const bool ok = p[1] == "obj" ? ExportOBJ(p[3], sel) : ExportGLTF(p[3], sel, p[1] == "glb");
++            Notify(ok ? p[3] : std::string(T("Could not write the file")), !ok);
++            continue;
++        }
++        const bool bevel = p[0] == "@BEVEL" && p.size() == 6, solid = p[0] == "@SOLIDIFY" && p.size() == 4;
++        if (!bevel && !solid) continue;
++        for (size_t i = 0; i < added.size(); i++) {
++            Mesh* m = added[i];
++            if (m->name != p[1] && m->name.compare(0, p[1].size() + 1, p[1] + ".") != 0) continue;   // import may rename to name.001
++            m->AddModifier(bevel ? ModifierType::Bevel : ModifierType::Solidify);
++            if (m->modifiers.empty()) break;
++            Modifier* md = m->modifiers.back();
++            if (bevel) {
++                md->bevel.width = (float)atof(p[2].c_str());
++                md->bevel.segments = (float)atoi(p[3].c_str());
++                md->bevel.limit = atoi(p[4].c_str());
++                md->bevel.angle = (float)atof(p[5].c_str());
++            } else {
++                md->solidify.thickness = (float)atof(p[2].c_str());
++                md->solidify.offset = (float)atof(p[3].c_str());
++            }
++            m->GenerateMeshModified();
++            break;
++        }
++    }
++}
++
++// the console: the whole report (errors and print output), first 12 lines
++static void ShowConsole(const std::string& report) {
++    std::istringstream lines(report);
++    std::string line, text;
++    for (int n = 0; n < 12 && std::getline(lines, line); )
++        if (!line.empty() && line[0] != '@') { text += line.substr(0, 90) + "\n"; n++; }
++    if (!confirmPopup) confirmPopup = new ConfirmPopup();
++    confirmPopup->Open(text, NULL);
++}
++
 +void W3dRunPythonCode(const std::string& code) {
 +    char* pref = SDL_GetPrefPath("Whisk3D", "Whisk3D");
 +    if (!pref) { Notify(T("Could not write the file"), true); return; }
++    const std::string folder = pref;
 +    const std::string script = std::string(pref) + "w3d_script.py", out = std::string(pref) + "w3d_script.obj";
 +    SDL_free(pref);
 +    {
@@ -1511,12 +2311,22 @@ index 0000000..156249b
 +        if (!f) { Notify(T("Could not write the file"), true); return; }
 +    }
 +    remove(out.c_str());
++    WriteContext(folder);
 +    const std::string report = Run(script, out);
 +    std::cout << "[python] " << report << std::endl;
 +    const std::string first = report.substr(0, report.find('\n'));
-+    if (first.compare(0, 2, "OK") != 0) { Notify(first, true); return; }
-+    if (ImportOBJ(out, false)) Notify(first, false);
-+    else Notify(T("Could not read the file"), true);
++    if (first.compare(0, 2, "OK") != 0) { Notify(first, true); ShowConsole(report); return; }
++    std::vector<Mesh*> before, after, added;
++    CollectMeshes(SceneCollection, before);
++    if (first.compare(0, 5, "OK 0 ") != 0 && !ImportOBJ(out, false)) { Notify(T("Could not read the file"), true); return; }
++    CollectMeshes(SceneCollection, after);
++    const std::set<Mesh*> old(before.begin(), before.end());
++    for (size_t i = 0; i < after.size(); i++) if (!old.count(after[i])) added.push_back(after[i]);
++    Notify(first, false);
++    ApplyRequests(report, added);
++    // print() output: any report line after the status that is not a request
++    for (size_t at = report.find('\n'); at != std::string::npos; at = report.find('\n', at + 1))
++        if (at + 1 < report.size() && report[at + 1] != '@' && report[at + 1] != '\n') { ShowConsole(report); break; }
 +    g_redraw = true;
 +}
 +
@@ -1575,6 +2385,95 @@ index 46244ba..4b213ac 100644
          if (type < 0) { err = "tipo de modificador desconocido: '" + t + "'"; return false; }
          UndoModAdd(m, type); m->GenerateMeshModified(); return true; // la MISMA puerta que el boton Add (deja paso de undo)
      }
+diff --git a/main/ui/ViewPorts/EdgePick.h b/main/ui/ViewPorts/EdgePick.h
+new file mode 100644
+index 0000000..b77ccd1
+--- /dev/null
++++ b/main/ui/ViewPorts/EdgePick.h
+@@ -0,0 +1,83 @@
++#ifndef W3D_EDGEPICK_H
++#define W3D_EDGEPICK_H
++// Screen-space edge picking. Pure math (no editor types) so it can be tested alone.
++#include <cmath>
++#include <vector>
++
++namespace edgepick {
++
++struct P3 { float x, y, z; };
++inline P3 Sub(const P3& a, const P3& b) { P3 r = { a.x-b.x, a.y-b.y, a.z-b.z }; return r; }
++inline P3 Lerp(const P3& a, const P3& b, float t) { P3 r = { a.x+(b.x-a.x)*t, a.y+(b.y-a.y)*t, a.z+(b.z-a.z)*t }; return r; }
++inline float Dot(const P3& a, const P3& b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
++inline P3 Cross(const P3& a, const P3& b) { P3 r = { a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x }; return r; }
++
++struct View { P3 pos, right, up, fwd; bool ortho; float sx, sy, zoom, panX, panY, width, height; };
++
++struct Cand { int edge; float ax, ay, bx, by, dist, depth; P3 point; bool blocked; };
++
++inline void Screen(const View& v, const P3& p, float& x, float& y, float& z) {
++    const P3 r = Sub(p, v.pos);
++    z = Dot(r, v.fwd);
++    const float w = v.ortho ? 1.0f : z;
++    x = (0.5f + 0.5f * (Dot(r, v.right) * v.zoom / (v.sx * w) + v.panX)) * v.width;
++    y = (0.5f - 0.5f * (Dot(r, v.up) * v.zoom / (v.sy * w) + v.panY)) * v.height;
++}
++
++// distance from (mx,my) to the projected edge. false = behind the camera or farther than radius
++inline bool Test(const View& v, P3 a, P3 b, float mx, float my, float radius, Cand& c) {
++    const float nearZ = 0.01f;
++    float za = Dot(Sub(a, v.pos), v.fwd), zb = Dot(Sub(b, v.pos), v.fwd);
++    if (za < nearZ && zb < nearZ) return false;
++    if (za < nearZ) { a = Lerp(a, b, (nearZ - za) / (zb - za)); }
++    if (zb < nearZ) { b = Lerp(b, a, (nearZ - zb) / (za - zb)); }
++    Screen(v, a, c.ax, c.ay, za);
++    Screen(v, b, c.bx, c.by, zb);
++    const float dx = c.bx - c.ax, dy = c.by - c.ay, l2 = dx*dx + dy*dy;
++    float t = l2 > 1e-6f ? ((mx - c.ax)*dx + (my - c.ay)*dy) / l2 : 0.0f;
++    t = t < 0 ? 0 : t > 1 ? 1 : t;
++    const float qx = c.ax + dx*t - mx, qy = c.ay + dy*t - my;
++    c.dist = std::sqrt(qx*qx + qy*qy);
++    if (!(c.dist <= radius)) return false;
++    float s = t;                        // parameter in 3D (perspective correct)
++    if (!v.ortho) s = (t / zb) / ((1.0f - t) / za + t / zb);
++    c.point = Lerp(a, b, s);
++    c.depth = za + (zb - za) * s;
++    c.blocked = false;
++    return true;
++}
++
++// does the triangle hide the point from the camera?
++inline bool Hides(const View& v, const P3& point, const P3& a, const P3& b, const P3& c) {
++    P3 from = v.pos;
++    if (v.ortho) { from.x = point.x - v.fwd.x*1000; from.y = point.y - v.fwd.y*1000; from.z = point.z - v.fwd.z*1000; }
++    const P3 dir = Sub(point, from), e1 = Sub(b, a), e2 = Sub(c, a), p = Cross(dir, e2);
++    const float det = Dot(e1, p);
++    if (std::fabs(det) < 1e-12f) return false;
++    const P3 s = Sub(from, a), q = Cross(s, e1);
++    const float u = Dot(s, p) / det, w = Dot(dir, q) / det, t = Dot(e2, q) / det;
++    return u >= 0 && w >= 0 && u + w <= 1 && t > 0 && t < (v.ortho ? 0.99999f : 0.998f);
++}
++
++// closest on screen wins; within 'tie' pixels the nearer depth wins, then distance, then index
++inline int Best(const std::vector<Cand>& c, float tie) {
++    float dmin = 1e30f;
++    for (size_t i = 0; i < c.size(); i++) if (!c[i].blocked && c[i].dist < dmin) dmin = c[i].dist;
++    int best = -1;
++    for (size_t i = 0; i < c.size(); i++) {
++        if (c[i].blocked || c[i].dist > dmin + tie) continue;
++        if (best < 0 || c[i].depth < c[best].depth - 1e-4f ||
++            (std::fabs(c[i].depth - c[best].depth) <= 1e-4f && c[i].dist < c[best].dist)) best = (int)i;
++    }
++    return best < 0 ? -1 : c[best].edge;
++}
++
++} // namespace edgepick
++
++// settings and the data of the last pick (for the debug overlay); defined in Pick3D.cpp
++extern float g_edgePickRadiusDp;
++extern bool g_pickDebug;
++extern std::vector<edgepick::Cand> g_pickCands;
++extern float g_pickX, g_pickY, g_pickRadius;
++extern int g_pickWinner;
++#endif
 diff --git a/main/ui/ViewPorts/IDE.cpp b/main/ui/ViewPorts/IDE.cpp
 index bb71198..4fae42c 100644
 --- a/main/ui/ViewPorts/IDE.cpp
@@ -1881,10 +2780,15 @@ index cc794d1..414086a 100644
          Gray(it, (ActiveObj == NULL));
          it = WithShortcut(gMenuObject->Add(T("Move"), OBJ_MOVE, IconType::move), "@out.move");
 diff --git a/main/ui/ViewPorts/Pick3D.cpp b/main/ui/ViewPorts/Pick3D.cpp
-index d814f24..012e7e9 100644
+index d814f24..6314906 100644
 --- a/main/ui/ViewPorts/Pick3D.cpp
 +++ b/main/ui/ViewPorts/Pick3D.cpp
-@@ -79,7 +79,7 @@ static bool PickUsesGLES2() {
+@@ -1,3 +1,4 @@
++#include "EdgePick.h"
+ #include "ViewPorts/SpatialAnimation.h"
+ #include "io/PrefabsEditor.h"
+ #include "objects/InstancePrefab.h"
+@@ -79,7 +80,7 @@ static bool PickUsesGLES2() {
  
  // Tipos seleccionables por click: mallas, guias del viewport y objetos con icono.
  static bool PickSelectable(Object* obj) {
@@ -1893,7 +2797,85 @@ index d814f24..012e7e9 100644
      ObjectType t = obj->getType();
      // si el overlay de ese TIPO esta oculto (submenu "Objects"), tampoco se puede pickear (no se ve -> no se clickea).
      extern bool g_showLights, g_showCamera, g_showEmpty;
-@@ -1096,7 +1096,7 @@ static void BoxCollect(Object* o, std::vector<Object*>& out) {
+@@ -427,6 +428,67 @@ bool EditXRayVertexOverGizmo(Viewport3D* vp, int mx, int my) {
+     return !hits.empty() && !edit->vertSel[hits.front().vertex];
+ }
+ 
++// ---- edge picking by screen distance (EdgePick.h) ----
++float g_edgePickRadiusDp = 16.0f;
++bool g_pickDebug = false;
++std::vector<edgepick::Cand> g_pickCands;
++float g_pickX = 0, g_pickY = 0, g_pickRadius = 0;
++int g_pickWinner = -1;
++
++#if !defined(W3D_SYMBIAN) && !defined(__3DS__) && !defined(_arch_dreamcast) && !defined(W3D_PSP) && !defined(__vita__)
++#define W3D_CPU_EDGEPICK 1
++static float PickDensity() {   // pixels per dp
++    float dpi = 0.0f;
++    if (SDL_GetDisplayDPI(0, &dpi, NULL, NULL) != 0 || dpi <= 0.0f) return 1.0f;
++#ifdef __ANDROID__
++    const float d = dpi / 160.0f;
++#else
++    const float d = dpi / 96.0f;
++#endif
++    return d < 1.0f ? 1.0f : d > 4.0f ? 4.0f : d;
++}
++
++static edgepick::P3 ToP3(const Vector3& v) { edgepick::P3 p = { v.x, v.y, v.z }; return p; }
++
++static int EditPickEdgeCPU(Viewport3D* vp, Mesh* m, EditMesh* e, float mx, float my) {
++    if (!vp) return -1;
++    vp->BindView();
++    const Viewport3D::Lens L = vp->CurrentLens();
++    edgepick::View v = { ToP3(L.pos), ToP3(L.right), ToP3(L.arr), ToP3(L.fwd), L.ortho,
++                         L.sx, L.sy, L.zoom, L.panX, L.panY, (float)vp->width, (float)vp->height };
++    const float radius = g_edgePickRadiusDp * PickDensity() * (PickIsTouch() ? 1.0f : 0.5f);
++    Matrix4 W;
++    m->GetWorldMatrix(W);
++    g_pickCands.clear();
++    g_pickX = mx; g_pickY = my; g_pickRadius = radius;
++    for (int i = 0; i < e->NumEdges() && (size_t)(i * 6 + 5) < e->linePos.size(); i++) {
++        if (e->Hidden(SelEdge, i)) continue;
++        const GLfloat* p = &e->linePos[(size_t)i * 6];
++        edgepick::Cand c;
++        if (!edgepick::Test(v, ToP3(W * Vector3(p[0], p[1], p[2])), ToP3(W * Vector3(p[3], p[4], p[5])), mx, my, radius, c)) continue;
++        c.edge = i;
++        g_pickCands.push_back(c);
++    }
++    // occlusion (not in X-Ray): only the few candidates are tested against the triangles
++    const MeshIndex* tris = m->faces;
++    int count = m->facesSize;
++    if (e->numHidden > 0) { tris = e->visTris.empty() ? NULL : &e->visTris[0]; count = (int)e->visTris.size(); }
++    if (!g_xray && !g_pickCands.empty() && m->vertex && tris && count >= 3) {
++        std::vector<edgepick::P3> world((size_t)m->vertexSize);
++        for (int i = 0; i < m->vertexSize; i++)
++            world[i] = ToP3(W * Vector3(m->vertex[i*3], m->vertex[i*3+1], m->vertex[i*3+2]));
++        for (size_t k = 0; k < g_pickCands.size(); k++) {
++            edgepick::Cand& c = g_pickCands[k];
++            for (int t = 0; t + 2 < count && !c.blocked; t += 3)
++                c.blocked = edgepick::Hides(v, c.point, world[tris[t]], world[tris[t+1]], world[tris[t+2]]);
++        }
++    }
++    g_pickWinner = edgepick::Best(g_pickCands, 2.0f * PickDensity());
++    g_redraw = true;
++    return g_pickWinner;
++}
++#endif
++
+ static int EditPickIndex(int mode, int mx, int my, int vx, int vy, int vw, int vh, int screenH) {
+     Mesh* m = (Mesh*)g_editMesh;
+     if (!m) return -1;
+@@ -437,6 +499,9 @@ static int EditPickIndex(int mode, int mx, int my, int vx, int vy, int vw, int v
+         const int center = EditPickFaceXRay(m, e, mx - vx, my - vy);
+         if (center >= 0) return center;
+     }
++#ifdef W3D_CPU_EDGEPICK
++    if (mode == SelEdge) return EditPickEdgeCPU(Viewport3DActive, m, e, (float)(mx - vx), (float)(my - vy));
++#endif
+     const bool edgeMode = (mode == SelEdge);
+     const bool faceMode = (mode == SelFace);
+     const int N = faceMode ? e->NumFaces() : edgeMode ? e->NumEdges() : e->NumVerts();
+@@ -1096,7 +1161,7 @@ static void BoxCollect(Object* o, std::vector<Object*>& out) {
          if (!c || c->IsLocalPrefabContent()) continue;
          // (las RUTINAS -sin transformacion: Constructor, Limpiar pantalla- no estan en la escena 3D: una caja o el pincel
          //  que pasaba por el origen las elegia)
@@ -1902,6 +2884,15 @@ index d814f24..012e7e9 100644
          BoxCollect(c, out);   // las colecciones no se seleccionan, pero sus hijos si
      }
  }
+@@ -1117,7 +1182,7 @@ static void EditVisibleBuild(Viewport3D* vp, Mesh* m, EditMesh* e, EditVisible&
+         float sx, sy;
+         Vector3 w = W * Vector3(e->pos[k*3], e->pos[k*3+1], e->pos[k*3+2]);
+         if (!vp->ProjectPoint(w, sx, sy)) continue;
+-        px[(size_t)k] = sx - vp->x; py[(size_t)k] = sy - vp->y; vis[(size_t)k] = 1;
++        px[(size_t)k] = sx; py[(size_t)k] = sy; vis[(size_t)k] = 1;
+     }
+     // ---- QUE SE VE: sin X-Ray la caja agarra SOLO lo que esta de cara a la camara ----
+     // El criterio es el AREA CON SIGNO del poligono proyectado: si da vuelta al otro lado,
 diff --git a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp b/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
 index fe82211..1245554 100644
 --- a/main/ui/ViewPorts/PopUp/RedoMeshPanel.cpp
@@ -2098,6 +3089,37 @@ index 061caa1..424ea9a 100644
  
  // el panel (o su malla) sigue vivo? Lo usa el test 'uipunteros': si borran la malla que edita,
  // el panel tiene que cerrarse, porque sus campos apuntan a MIEMBROS de ella y los ESCRIBEN.
+diff --git a/main/ui/ViewPorts/Properties.cpp b/main/ui/ViewPorts/Properties.cpp
+index 01648d1..c5bd5dc 100644
+--- a/main/ui/ViewPorts/Properties.cpp
++++ b/main/ui/ViewPorts/Properties.cpp
+@@ -1,3 +1,6 @@
++#include "io/McpHttp.h"
++#include "io/W3dMcpNet.h"
++#include "ViewPorts/EdgePick.h"
+ #include "Outliner.h"
+ #include "edit/MeshKeyframes.h"
+ #include "edit/NormalEdit.h"
+@@ -10240,6 +10243,19 @@ void Properties::BuildGroups(){
+       pbAt->action = OpenShortcutsPopup;
+       propSettings->properties.push_back(pbAt); }
+ 
++#ifdef W3D_MCPHTTP
++    // MCP over the network (off on every launch)
++    { PropBool* on = new PropBool(T("MCP Server")); on->value = &g_mcpNetOn; on->onChange = W3dMcpNetToggle;
++      propSettings->properties.push_back(on);
++      PropBool* lan = new PropBool(T("MCP on Local Network")); lan->value = &g_mcpNetLan; lan->onChange = W3dMcpNetToggle;
++      propSettings->properties.push_back(lan);
++      PropButton* info = new PropButton(T("MCP Address and Token")); info->action = W3dMcpNetInfo;
++      propSettings->properties.push_back(info); }
++#endif
++    { PropFloat* pr = new PropFloat(T("Edge Pick Radius"), "dp");
++      pr->SetRange(6.0f, 48.0f); pr->integer = true; pr->value = &g_edgePickRadiusDp;
++      propSettings->properties.push_back(pr); }
++
+     { PropButton* pbSave = new PropButton(T("Save Changes"), IconType::save);
+       pbSave->action = ActionSaveConfig;
+       propSettings->properties.push_back(pbSave); }
 diff --git a/main/ui/ViewPorts/Properties.h b/main/ui/ViewPorts/Properties.h
 index eca42ec..061a552 100644
 --- a/main/ui/ViewPorts/Properties.h
@@ -2280,10 +3302,15 @@ index 97afa3c..6cdd3dc 100644
          propWireOffset->value = wire ? &wire->offset : NULL;
          propWireBoundary->value = wire ? &wire->boundary : NULL;
 diff --git a/main/ui/ViewPorts/ViewPort3D.cpp b/main/ui/ViewPorts/ViewPort3D.cpp
-index b25b1cf..ebc567b 100644
+index b25b1cf..093dd39 100644
 --- a/main/ui/ViewPorts/ViewPort3D.cpp
 +++ b/main/ui/ViewPorts/ViewPort3D.cpp
-@@ -6,6 +6,7 @@
+@@ -1,3 +1,4 @@
++#include "ViewPorts/EdgePick.h"
+ #include "ViewPorts/SpatialAnimation.h"
+ #include "edit/NormalEdit.h"
+ #include "io/StripMedia.h"
+@@ -6,6 +7,7 @@
  #include "objects/Empty.h"          // la REFERENCIA (Vacio con imagen) encima de la imagen trazada
  #include "objects/LightProbe.h"        // LightProbeNewPass: las sondas de luz tambien en el render a archivo
  #include "objects/Collection.h"
@@ -2291,7 +3318,7 @@ index b25b1cf..ebc567b 100644
  #include "render/RealTimeShadows.h"    // W3dShadowsPass / Fin: las sombras en tiempo real en el render a archivo
  #include "objects/Routine.h"   // g_w3dOnlyGame / W3dHasConstructor: quien limpia la pantalla
  #include "W3dScene.h"          // W3dScene3DActive (lua dibujar3D(false): el "Clear" del proyecto no corre)
-@@ -389,6 +390,9 @@ Viewport3D::Viewport3D(Vector3 pos){
+@@ -389,6 +391,9 @@ Viewport3D::Viewport3D(Vector3 pos){
          MenuObject = new PopupMenu(); MenuObject->title = T("Object");
          MenuObject->Add(T("Transform"), 0, IconType::move, MenuTransform);    // abre submenu
          MenuObject->Add(T("Set Origin"), 4, IconType::pivotCursor, MenuSetOrigin);  // abre submenu
@@ -2301,7 +3328,62 @@ index b25b1cf..ebc567b 100644
          MenuObject->Add(T("Apply"), 6, IconType::notifOk, MenuApply)->shortcut = "@3d.apply"; // submenu Location/Rotation/Scale/All
          // IMAN (Shift+S): el cursor 3D a lo seleccionado / al origen, lo seleccionado al cursor... En Modo Objeto solo
          // se abria con el atajo: en pantallas tactiles y en el N95 no habia forma de mover el cursor 3D. Sus opciones
-@@ -6274,6 +6278,8 @@ void Viewport3D::event_key_down(int keyCode, bool repeat){
+@@ -676,6 +681,7 @@ void Viewport3D::OpenMenuOverlays(int x, int y){
+     // siempre encima -> se ven y se pueden SELECCIONAR los verts/aristas de atras (los tapados por las caras).
+     // Modo propio, NO se grisa con Show Overlays. Global (una sola malla en edicion a la vez).
+     MenuOverlays->AddCheck(T("X-Ray"), 14, &g_xray);
++    MenuOverlays->AddCheck(T("Edge Pick Debug"), 190, &g_pickDebug);
+     // Letterbox negro: con encuadre declarado + juego corriendo, las bandas de afuera
+     // del marco se pintan OPACAS como en el dispositivo. OFF (default) = atenuadas,
+     // para ver que hay afuera y auditar el culling. NO se grisa con Show Overlays
+@@ -2406,6 +2412,38 @@ static void StencilRender3D(Viewport3D* vp, bool gizmo) {
+ static bool g_stencilDrag3D = false;   // un arrastre fuera de las manijas mueve el stencil (se confirma al soltar)
+ // CRUZ GUIA / CAJA del box select. Mismo ortho 2D local que el circulo del pincel: es un
+ // overlay de pantalla, no geometria de la escena.
++// debug: the candidates of the last edge tap (green = winner, red = hidden, yellow = other) with their distance
++static void PickDebugRender3D(Viewport3D* vp) {
++    if (!g_pickDebug || Viewport3DActive != vp || InteractionMode != EditMode) return;
++    namespace gfx = w3dEngine;
++    gfx::MatrixMode(gfx::Projection); gfx::LoadIdentity();
++    gfx::Ortho(0, vp->width, vp->height, 0, -1, 1);
++    gfx::MatrixMode(gfx::ModelView); gfx::LoadIdentity();
++    gfx::Disable(gfx::DepthTest); gfx::Disable(gfx::Lighting);
++    for (size_t i = 0; i < g_pickCands.size() && i < 8; i++) {
++        const edgepick::Cand& c = g_pickCands[i];
++        const bool win = c.edge == g_pickWinner;
++        const float r = win ? 0.0f : 1.0f, g = c.blocked ? 0.0f : 1.0f;
++        const GLfloat line[6] = { c.ax, c.ay, 0, c.bx, c.by, 0 };
++        gfx::Disable(gfx::Texture2D); gfx::DisableArray(gfx::TexCoordArray);
++        gfx::EnableArray(gfx::VertexArray);
++        gfx::Color4f(r, g, 0, 1);
++        gfx::VertexPointer3f(0, line);
++        gfx::DrawLines(2);
++        gfx::Enable(gfx::Texture2D); gfx::EnableArray(gfx::TexCoordArray);
++        gfx::BindTexture(Textures[0]->iID);
++        char text[64];
++        snprintf(text, sizeof(text), "E%d %.1fpx z%.2f%s", c.edge, c.dist, c.depth, c.blocked ? " hid" : "");
++        gfx::PushMatrix();
++        gfx::Translatef(8, (GLfloat)(40 + i * 18 * GlobalScale / 3), 0);
++        gfx::Color4f(r, g, 0, 1);
++        RenderBitmapText(text, textAlign::left, vp->width - 16);
++        gfx::PopMatrix();
++    }
++    gfx::Color4f(1, 1, 1, 1);
++    gfx::Invalidate();
++}
++
+ static void BoxSelectRender3D(Viewport3D* vp) {
+     if (!BoxSelectActive() && !CircleSelectActive()) return;
+     if (Viewport3DActive != vp) return;   // la caja es de UN viewport (el activo)
+@@ -3436,6 +3474,7 @@ void Viewport3D::Render() {
+     RenderSnapIndicator(); // recuadro verde en el target de snap (encima de todo)
+     KnifeRenderOverlay(this); // el enganche del cuchillo bajo el mouse (recuadro / rombo / punto)
+     WP3DRenderBrush(this); // circulo del pincel (modo Weight Paint), siguiendo al mouse
++    PickDebugRender3D(this);
+     BoxSelectRender3D(this); // cruz guia / caja de seleccion (tecla B)
+     StencilRender3D(this, true); // el gizmo del stencil (moviendolo)
+     g_prof.viewport3d += W3dNowMs() - _tVp0; // profiler: cierra el tiempo de este viewport 3D
+@@ -6274,6 +6313,8 @@ void Viewport3D::event_key_down(int keyCode, bool repeat){
                  // Shift+N: Recalculate Normals (Edit Mode), igual que el menu Face
                  if (LShiftPressed && state == editNavigation && InteractionMode == EditMode && g_editMesh)
                      LayoutRecalcNormals();
@@ -2505,10 +3587,10 @@ index c35c7d9..e2f2908 100644
  Width Type	Tipo de ancho
 diff --git a/res/python/bmesh.py b/res/python/bmesh.py
 new file mode 100644
-index 0000000..ee6e391
+index 0000000..dab5f58
 --- /dev/null
 +++ b/res/python/bmesh.py
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,101 @@
 +"""Minimal bmesh: new(), verts/edges/faces .new(), from_mesh(), to_mesh(), free()."""
 +
 +
@@ -2567,6 +3649,43 @@ index 0000000..ee6e391
 +    def free(self): pass
 +
 +
++
++class _Ops:
++    """bmesh.ops: extrude_face_region, translate, create_cube"""
++    def extrude_face_region(self, bm, geom):
++        chosen = [f for f in geom if isinstance(f, _Face)]
++        edges, moved = {}, {}
++        for f in chosen:
++            for k, a in enumerate(f.verts):
++                b = f.verts[(k + 1) % len(f.verts)]
++                key = frozenset((a, b))
++                edges[key] = None if key in edges else (a, b)
++        for f in chosen:
++            for v in f.verts:
++                if v not in moved:
++                    moved[v] = bm.verts.new(v.co)
++            f.verts = [moved[v] for v in f.verts]
++        for side in edges.values():
++            if side:
++                a, b = side
++                bm.faces.new([a, b, moved[b], moved[a]])
++        return {"geom": list(moved.values()) + chosen}
++
++    def translate(self, bm, verts, vec):
++        from mathutils import Vector
++        for v in verts:
++            v.co = v.co + Vector(vec)
++
++    def create_cube(self, bm, size=1.0):
++        h = size / 2.0
++        v = [bm.verts.new((x, y, z)) for x in (-h, h) for y in (-h, h) for z in (-h, h)]
++        for f in [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]:
++            bm.faces.new([v[i] for i in f])
++        return {"verts": v}
++
++
++ops = _Ops()
++
 +def new():
 +    return BMesh()
 +
@@ -2575,10 +3694,10 @@ index 0000000..ee6e391
 +    raise AttributeError("bmesh.%s is not supported by Whisk3D" % name)
 diff --git a/res/python/bpy.py b/res/python/bpy.py
 new file mode 100644
-index 0000000..69de861
+index 0000000..eb42cf8
 --- /dev/null
 +++ b/res/python/bpy.py
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,448 @@
 +"""Whisk3D's stand-in for Blender's `bpy`: the part used to GENERATE MODELS.
 +
 +It is not Blender. Scripts build meshes and objects in memory (Z is up, as in Blender)
@@ -3005,6 +4124,8 @@ index 0000000..69de861
 +        primitive_torus_add=_torus), object=_Guard(
 +        _path="bpy.ops.object", select_all=_select_all, delete=_delete, mode_set=_mode_set,
 +        shade_smooth=_shade(True), shade_flat=_shade(False)))
++    import w3d_ext
++    w3d_ext.install(globals())
 +
 +
 +def _reset():
@@ -3139,12 +4260,412 @@ index 0000000..99da43e
 +    def determinant(self):
 +        a, b, c = self.m[0][:3], self.m[1][:3], self.m[2][:3]
 +        return (a[0]*(b[1]*c[2]-b[2]*c[1]) - a[1]*(b[0]*c[2]-b[2]*c[0]) + a[2]*(b[0]*c[1]-b[1]*c[0]))
+diff --git a/res/python/w3d_ext.py b/res/python/w3d_ext.py
+new file mode 100644
+index 0000000..d91418e
+--- /dev/null
++++ b/res/python/w3d_ext.py
+@@ -0,0 +1,394 @@
++"""Additions to Whisk3D's bpy: live scene snapshot, bmesh-style extrude, UVs, modifiers, export."""
++import math
++import os
++import struct
++
++from mathutils import Vector
++
++requests = []   # lines for the app, sent in the report after "OK"
++outdir = "."
++g = {}          # bpy's globals
++DONE = {"FINISHED"}
++
++
++# ---- modifiers ------------------------------------------------------------
++class Modifier:
++    def __init__(self, name, type):
++        self.name, self.type = name, type
++        self.width, self.segments, self.limit_method, self.angle_limit = 0.1, 1, "ANGLE", math.radians(30)
++        self.thickness, self.offset = 0.01, -1.0
++        self.use_axis = [True, False, False]
++
++
++class Modifiers(list):
++    def new(self, name, type):
++        if type not in ("BEVEL", "SOLIDIFY", "MIRROR"):
++            raise ValueError("modifier %s is not supported in scripts (BEVEL, SOLIDIFY, MIRROR are)" % type)
++        self.append(Modifier(name, type))
++        return self[-1]
++
++
++def mirrored(mesh, mods):
++    """local space points and faces [(ids, uvs, polygon)] with the MIRROR modifiers applied"""
++    points = [Vector(v.co) for v in mesh.vertices]
++    faces = [(list(p.vertices), p.uvs, p) for p in mesh.polygons]
++    for m in mods:
++        if m.type != "MIRROR":
++            continue
++        for axis in range(3):
++            if not m.use_axis[axis]:
++                continue
++            remap = {}
++            for i in range(len(points)):
++                if abs(points[i][axis]) < 1e-4:
++                    remap[i] = i
++                else:
++                    c = list(points[i])
++                    c[axis] = -c[axis]
++                    remap[i] = len(points)
++                    points.append(Vector(c))
++            faces += [([remap[i] for i in ids][::-1], uv[::-1] if uv else None, p) for ids, uv, p in faces]
++    return points, faces
++
++
++# ---- extrude ---------------------------------------------------------------
++def extrude(mesh, chosen, value):
++    """extrudes the chosen polygons as one region"""
++    edges, moved = {}, {}
++    for p in chosen:
++        for k, a in enumerate(p.vertices):
++            b = p.vertices[(k + 1) % len(p.vertices)]
++            key = (min(a, b), max(a, b))
++            edges[key] = None if key in edges else (a, b)
++    for p in chosen:
++        for i in p.vertices:
++            if i not in moved:
++                moved[i] = len(mesh.vertices)
++                mesh.vertices.append(g["MeshVertex"](mesh.vertices[i].co + Vector(value), moved[i]))
++        p.vertices = [moved[i] for i in p.vertices]
++    for side in edges.values():
++        if side:
++            a, b = side
++            mesh.polygons.append(g["MeshPolygon"]([a, b, moved[b], moved[a]], len(mesh.polygons)))
++
++
++def _meshes():
++    return [o.data for o in g["context"].selected_objects if o.type == "MESH"]
++
++
++def extrude_region_move(TRANSFORM_OT_translate=None, **kw):
++    if g["context"].mode != "EDIT_MESH":
++        raise RuntimeError("extrude_region_move needs mode_set(mode='EDIT')")
++    value = (TRANSFORM_OT_translate or {}).get("value", (0, 0, 0))
++    for mesh in _meshes():
++        extrude(mesh, [p for p in mesh.polygons if p.select], value)
++    return DONE
++
++
++def select_all(action="TOGGLE"):
++    for mesh in _meshes():
++        on = action == "SELECT" or (action == "TOGGLE" and not any(p.select for p in mesh.polygons))
++        for p in mesh.polygons:
++            p.select = not p.select if action == "INVERT" else on
++    return DONE
++
++
++# ---- UVs -------------------------------------------------------------------
++def _normal(pts):
++    n = Vector((0, 0, 0))
++    for i, a in enumerate(pts):
++        b = pts[(i + 1) % len(pts)]
++        n += Vector(((a[1]-b[1])*(a[2]+b[2]), (a[2]-b[2])*(a[0]+b[0]), (a[0]-b[0])*(a[1]+b[1])))
++    return n.normalized()
++
++
++def project(mesh, limit, margin):
++    """groups neighbour faces by angle, flattens each group, packs the groups into 0..1"""
++    polys = mesh.polygons
++    if not polys:
++        return
++    normals = [_normal([mesh.vertices[i].co for i in p.vertices]) for p in polys]
++    at = {}
++    for f, p in enumerate(polys):
++        for k, a in enumerate(p.vertices):
++            b = p.vertices[(k + 1) % len(p.vertices)]
++            at.setdefault((min(a, b), max(a, b)), []).append(f)
++    near = [set() for _ in polys]
++    for fs in at.values():
++        for f in fs:
++            near[f].update(fs)
++    seen, islands, cos = set(), [], math.cos(limit)
++    for seed in range(len(polys)):
++        if seed in seen:
++            continue
++        seen.add(seed)
++        group, todo, n = [], [seed], normals[seed]
++        while todo:
++            f = todo.pop()
++            group.append(f)
++            for h in near[f]:
++                if h not in seen and normals[h].dot(n) >= cos:
++                    seen.add(h)
++                    todo.append(h)
++        up = Vector((0, 0, 1)) if abs(n[2]) < 0.9 else Vector((0, 1, 0))
++        u = up.cross(n).normalized()
++        v = n.cross(u)
++        flat = {f: [(mesh.vertices[i].co.dot(u), mesh.vertices[i].co.dot(v)) for i in polys[f].vertices]
++                for f in group}
++        xs = [q[0] for c in flat.values() for q in c]
++        ys = [q[1] for c in flat.values() for q in c]
++        islands.append((max(ys) - min(ys), max(xs) - min(xs), min(xs), min(ys), flat))
++    islands.sort(key=lambda i: -i[0])
++    area = sum((w + 1e-9) * (h + 1e-9) for h, w, _, _, _ in islands)
++    row = max(math.sqrt(area) * 1.1, max(i[1] for i in islands)) or 1.0
++    gap = margin * row
++    x = y = tall = wide = 0.0
++    placed = []
++    for h, w, x0, y0, flat in islands:
++        if x > 0 and x + w > row:
++            x, y, tall = 0.0, y + tall + gap, 0.0
++        placed.append((x - x0, y - y0, flat))
++        wide, tall, x = max(wide, x + w), max(tall, h), x + w + gap
++    size = max(wide, y + tall) or 1.0
++    for dx, dy, flat in placed:
++        for f, c in flat.items():
++            polys[f].uvs = [Vector(((a + dx) / size, (b + dy) / size)) for a, b in c]
++
++
++def smart_project(angle_limit=math.radians(66), island_margin=0.02, **kw):
++    for mesh in _meshes():
++        project(mesh, angle_limit, island_margin)
++    return DONE
++
++
++def unwrap(margin=0.02, **kw):
++    g["_warn"]("unwrap uses angle based projection here, not LSCM; seams are ignored")
++    return smart_project(island_margin=margin)
++
++
++def cube_project(cube_size=2.0, **kw):
++    for mesh in _meshes():
++        for p in mesh.polygons:
++            pts = [mesh.vertices[i].co for i in p.vertices]
++            n = _normal(pts)
++            k = max(range(3), key=lambda i: abs(n[i]))
++            a, b = [i for i in range(3) if i != k]
++            p.uvs = [Vector((q[a] / cube_size + 0.5, q[b] / cube_size + 0.5)) for q in pts]
++    return DONE
++
++
++# ---- export ----------------------------------------------------------------
++def _path(filepath, ext):
++    if not filepath:
++        raise ValueError("filepath is required")
++    if not filepath.lower().endswith(ext):
++        filepath += ext
++    return filepath if os.path.isabs(filepath) else os.path.join(outdir, filepath)
++
++
++def export_gltf(filepath="", export_format="GLB", use_selection=False, **kw):
++    ext = ".glb" if export_format == "GLB" else ".gltf"
++    requests.append("@EXPORT\t%s\t%d\t%s" % (ext[1:], use_selection, _path(filepath, ext)))
++    return DONE
++
++
++def export_obj(filepath="", use_selection=False, export_selected_objects=False, **kw):
++    requests.append("@EXPORT\tobj\t%d\t%s" % (use_selection or export_selected_objects, _path(filepath, ".obj")))
++    return DONE
++
++
++def _prop(v):
++    if isinstance(v, int):
++        return b"I" + struct.pack("<i", v)
++    if isinstance(v, str):
++        b = v.encode("utf-8")
++        return b"S" + struct.pack("<I", len(b)) + b
++    kind = "d" if isinstance(v[0], float) else "i"
++    raw = struct.pack("<%d%s" % (len(v), kind), *v)
++    return kind.encode() + struct.pack("<III", len(v), 0, len(raw)) + raw
++
++
++def _node(out, name, props=(), kids=()):
++    """appends one binary FBX 7.4 record; end offsets are absolute"""
++    start = len(out)
++    body = b"".join(_prop(p) for p in props)
++    out += struct.pack("<IIIB", 0, len(props), len(body), len(name)) + name.encode() + body
++    for k in kids:
++        _node(out, *k)
++    if kids:
++        out += b"\0" * 13
++    out[start:start + 4] = struct.pack("<I", len(out))
++
++
++def export_fbx(filepath="", use_selection=False, **kw):
++    path = _path(filepath, ".fbx")
++    ctx = g["context"]
++    objects, links, uid = [], [], 1000
++    for o in (ctx.selected_objects if use_selection else list(ctx.scene.objects)):
++        if o.type != "MESH":
++            continue
++        points, faces = mirrored(o.data, o.modifiers)
++        matrix = o.matrix_world
++        verts, index, uvs, mats, slots = [], [], [], [], []
++        for p in points:
++            w = matrix @ p
++            verts += [w[0] * 100.0, w[2] * 100.0, -w[1] * 100.0]   # Y up, centimetres
++        flip = matrix.determinant() < 0
++        for ids, uv, poly in faces:
++            if flip:
++                ids, uv = ids[::-1], uv[::-1] if uv else None
++            index += ids[:-1] + [-ids[-1] - 1]
++            for k in range(len(ids)):
++                uvs += [float(uv[k][0]), float(uv[k][1])] if uv else [0.0, 0.0]
++            slot = poly.material_index
++            mat = o.data.materials[slot] if 0 <= slot < len(o.data.materials) else None
++            if mat not in slots:
++                slots.append(mat)
++            mats.append(slots.index(mat))
++        geo, model = uid, uid + 1
++        uid += 2
++        layer = lambda kind: ("LayerElement", [], [("Type", [kind]), ("TypedIndex", [0])])
++        objects.append(("Geometry", [_Long(geo), o.data.name + "\x00\x01Geometry", "Mesh"], [
++            ("Vertices", [verts]), ("PolygonVertexIndex", [index]), ("GeometryVersion", [124]),
++            ("LayerElementUV", [0], [("Name", ["UVMap"]), ("MappingInformationType", ["ByPolygonVertex"]),
++                                     ("ReferenceInformationType", ["Direct"]), ("UV", [uvs])]),
++            ("LayerElementMaterial", [0], [("MappingInformationType", ["ByPolygon"]),
++                                           ("ReferenceInformationType", ["IndexToDirect"]), ("Materials", [mats])]),
++            ("Layer", [0], [layer("LayerElementUV"), layer("LayerElementMaterial")])]))
++        objects.append(("Model", [_Long(model), o.name + "\x00\x01Model", "Mesh"], [("Version", [232]), ("Properties70", [], [])]))
++        links += [(geo, model), (model, 0)]
++        for mat in slots:
++            c = mat.color() if mat else (0.8, 0.8, 0.8, 1.0)
++            color = ("P", ["DiffuseColor", "Color", "", "A"] + [_Double(x) for x in c[:3]])
++            objects.append(("Material", [_Long(uid), (mat.name if mat else "Material") + "\x00\x01Material", ""],
++                            [("ShadingModel", ["phong"]), ("Properties70", [], [color])]))
++            links.append((uid, model))
++            uid += 1
++    if not objects:
++        raise ValueError("nothing to export")
++    out = bytearray(b"Kaydara FBX Binary  \x00\x1a\x00" + struct.pack("<I", 7400))
++    _node(out, "FBXHeaderExtension", kids=[("FBXVersion", [7400])])
++    axes = [("P", [n, "int", "Integer", "", v]) for n, v in (("UpAxis", 1), ("UpAxisSign", 1), ("FrontAxis", 2),
++            ("FrontAxisSign", 1), ("CoordAxis", 0), ("CoordAxisSign", 1))]
++    axes.append(("P", ["UnitScaleFactor", "double", "Number", "", _Double(1.0)]))
++    _node(out, "GlobalSettings", kids=[("Version", [1000]), ("Properties70", [], axes)])
++    _node(out, "Definitions", kids=[("Version", [100])])
++    _node(out, "Objects", kids=objects)
++    _node(out, "Connections", kids=[("C", ["OO", _Long(a), _Long(b)]) for a, b in links])
++    out += b"\0" * 13
++    with open(path, "wb") as f:
++        f.write(out)
++    print("Saved " + path)
++    return DONE
++
++
++class _Long(int):
++    pass
++
++
++class _Double(float):
++    pass
++
++
++_base_prop = _prop
++
++
++def _prop(v):   # object ids are 64 bit; colors are doubles
++    if isinstance(v, _Long):
++        return b"L" + struct.pack("<q", v)
++    if isinstance(v, _Double):
++        return b"D" + struct.pack("<d", v)
++    return _base_prop(v)
++
++
++# ---- the app's scene -------------------------------------------------------
++def signature(o):
++    return repr((tuple(tuple(round(c, 5) for c in v.co) for v in o.data.vertices),
++                 [(p.vertices, p.use_smooth, p.uvs and [tuple(u) for u in p.uvs]) for p in o.data.polygons],
++                 tuple(o.location), tuple(o.rotation_euler), tuple(o.scale), len(o.modifiers)))
++
++
++def load_context(folder):
++    """reads w3d_context.txt (mode, selection, output folder) and the scene snapshot"""
++    global outdir
++    outdir = folder
++    path = os.path.join(folder, "w3d_context.txt")
++    if not os.path.exists(path):
++        return
++    info = {"selected": []}
++    with open(path, encoding="utf-8") as f:
++        for line in f:
++            key, _, value = line.rstrip("\n").partition(" ")
++            if key == "selected":
++                info[key].append(value)
++            else:
++                info[key] = value
++    outdir = info.get("outdir", folder)
++    scene = os.path.join(folder, "w3d_scene.obj")
++    if os.path.exists(scene):
++        _load_obj(scene)
++    context, data = g["context"], g["data"]
++    for o in context.scene.objects:
++        o.select_set(o.name in info["selected"])
++        if o.name == info.get("active"):
++            context.view_layer.objects.active = o
++        o._original = signature(o)
++    context.mode = "EDIT_MESH" if info.get("mode") == "EDIT" else "OBJECT"
++
++
++def _load_obj(path):
++    verts, uvs, mesh, local = [], [], None, {}
++    context, data = g["context"], g["data"]
++    with open(path, encoding="utf-8", errors="replace") as f:
++        for line in f:
++            key, _, rest = line.strip().partition(" ")
++            if key == "v":
++                c = [float(x) for x in rest.split()[:3]]
++                verts.append((c[0], -c[2], c[1]))
++            elif key == "vt":
++                uvs.append(Vector([float(x) for x in rest.split()[:2]]))
++            elif key == "o":
++                mesh, local = data.meshes.new(rest), {}
++                context.scene.collection.objects.link(data.objects.new(rest, mesh))
++            elif key == "usemtl" and mesh is not None:
++                mat = data.materials.get(rest) or data.materials.new(rest)
++                if mat not in mesh.materials:
++                    mesh.materials.append(mat)
++                slot = mesh.materials.index(mat)
++            elif key == "f" and mesh is not None:
++                ids, uv = [], []
++                for ref in rest.split():
++                    part = ref.split("/")
++                    i = int(part[0]) - 1
++                    if i not in local:
++                        local[i] = len(mesh.vertices)
++                        mesh.vertices.append(g["MeshVertex"](verts[i], local[i]))
++                    ids.append(local[i])
++                    if len(part) > 1 and part[1]:
++                        uv.append(uvs[int(part[1]) - 1])
++                p = g["MeshPolygon"](ids, len(mesh.polygons))
++                p.uvs = uv if len(uv) == len(ids) else None
++                p.material_index = locals().get("slot", 0)
++                mesh.polygons.append(p)
++
++
++# ---- hook into bpy ---------------------------------------------------------
++def install(namespace):
++    g.update(namespace)
++    del requests[:]
++    namespace["_Modifiers"] = Modifiers
++    g["_Modifiers"] = Modifiers
++    namespace["MeshPolygon"].uvs = None
++    context, ops, guard = namespace["context"], namespace["ops"], namespace["_Guard"]
++    context.mode = "OBJECT"
++
++    def mode_set(mode="OBJECT", **kw):
++        context.mode = "EDIT_MESH" if mode == "EDIT" else "OBJECT"
++        return DONE
++
++    ops.object.mode_set = mode_set
++    ops.mesh.extrude_region_move = extrude_region_move
++    ops.mesh.select_all = select_all
++    ops.uv = guard(_path="bpy.ops.uv", smart_project=smart_project, unwrap=unwrap, cube_project=cube_project)
++    ops.export_scene = guard(_path="bpy.ops.export_scene", gltf=export_gltf, fbx=export_fbx, obj=export_obj)
++    ops.wm = guard(_path="bpy.ops.wm", obj_export=export_obj)
 diff --git a/res/python/w3d_run.py b/res/python/w3d_run.py
 new file mode 100644
-index 0000000..7884da8
+index 0000000..db93748
 --- /dev/null
 +++ b/res/python/w3d_run.py
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,146 @@
 +"""Runs a Blender-style script and writes the scene it built as OBJ + MTL.
 +
 +Android calls run(); desktop runs:  python3 w3d_run.py script.py out.obj
@@ -3161,6 +4682,7 @@ index 0000000..7884da8
 +    sys.path.insert(0, HERE)
 +
 +import bpy
++import w3d_ext
 +from mathutils import Vector
 +
 +TIME_LIMIT = 60.0
@@ -3178,36 +4700,38 @@ index 0000000..7884da8
 +def export(path):
 +    mtl = os.path.splitext(path)[0] + ".mtl"
 +    lines = ["mtllib " + os.path.basename(mtl)]
-+    materials, count, v_total, n_total = {}, 0, 0, 0
++    materials, count, v_total, n_total, t_total = {}, 0, 0, 0, 0
 +    for obj in bpy._scene_objects():
 +        if obj.type != "MESH" or not obj.data.polygons:
 +            continue
++        if getattr(obj, "_original", None) == w3d_ext.signature(obj):
++            continue  # already in the app and unchanged
 +        mesh, matrix = obj.data, obj.matrix_world
 +        flip = matrix.determinant() < 0
 +        points = []
-+        for v in mesh.vertices:
-+            p = matrix @ v.co
++        local, polygons = w3d_ext.mirrored(mesh, obj.modifiers)
++        for co in local:
++            p = matrix @ co
 +            points.append((p[0], p[2], -p[1]))  # Blender is Z up, Whisk3D is Y up
 +        faces = []
-+        for p in mesh.polygons:
-+            ids = list(p.vertices)
++        for ids, uv, p in polygons:
 +            if flip:
-+                ids.reverse()
++                ids, uv = ids[::-1], uv[::-1] if uv else None
 +            if len(set(ids)) >= 3:
-+                faces.append((ids, p))
-+        corners = sum(len(ids) for ids, p in faces)
++                faces.append((ids, p, uv))
++        corners = sum(len(ids) for ids, p, uv in faces)
 +        if len(points) > MAX_VERTICES or corners > MAX_VERTICES * 2:
 +            raise ValueError("'%s' is too big for the editor (%d vertices)" % (obj.name, len(points)))
-+        normals = [_normal([points[i] for i in ids]) for ids, p in faces]
++        normals = [_normal([points[i] for i in ids]) for ids, p, uv in faces]
 +        smooth = {}
-+        for (ids, p), n in zip(faces, normals):
++        for (ids, p, uv), n in zip(faces, normals):
 +            if p.use_smooth:
 +                for i in ids:
 +                    smooth[i] = smooth.get(i, Vector((0, 0, 0))) + n
 +        lines.append("o " + obj.name.replace(" ", "_"))
 +        lines += ["v %.6f %.6f %.6f" % q for q in points]
 +        current, written = None, {}
-+        for (ids, p), flat in zip(faces, normals):
++        for (ids, p, uv), flat in zip(faces, normals):
 +            slot = mesh.materials[p.material_index] if 0 <= p.material_index < len(mesh.materials) else None
 +            name = slot.name.replace(" ", "_") if slot else "Material"
 +            materials[name] = slot.color() if slot else (0.8, 0.8, 0.8, 1.0)
@@ -3215,15 +4739,28 @@ index 0000000..7884da8
 +                lines.append("usemtl " + name)
 +                current = name
 +            refs = []
-+            for i in ids:
++            for k, i in enumerate(ids):
 +                key = ("s", i) if p.use_smooth else ("f", id(p))
 +                if key not in written:
 +                    n = smooth[i].normalized() if p.use_smooth else flat
 +                    lines.append("vn %.5f %.5f %.5f" % tuple(n))
 +                    n_total += 1
 +                    written[key] = n_total
-+                refs.append("%d//%d" % (v_total + i + 1, written[key]))
++                t = ""
++                if uv:
++                    lines.append("vt %.6f %.6f" % (uv[k][0], uv[k][1]))
++                    t_total += 1
++                    t = t_total
++                refs.append("%d/%s/%d" % (v_total + i + 1, t, written[key]))
 +            lines.append("f " + " ".join(refs))
++        for m in obj.modifiers:
++            name = obj.name.replace(" ", "_")
++            if m.type == "BEVEL":
++                limit = {"ANGLE": 0, "NONE": 1, "WEIGHT": 2}.get(m.limit_method, 0)
++                w3d_ext.requests.append("@BEVEL\t%s\t%f\t%d\t%d\t%f" % (
++                    name, m.width, m.segments, limit, m.angle_limit * 57.29578))
++            elif m.type == "SOLIDIFY":
++                w3d_ext.requests.append("@SOLIDIFY\t%s\t%f\t%f" % (name, m.thickness, m.offset))
 +        v_total += len(points)
 +        count += 1
 +    with open(path, "w") as f:
@@ -3247,6 +4784,7 @@ index 0000000..7884da8
 +
 +    try:
 +        bpy._reset()
++        w3d_ext.load_context(os.path.dirname(os.path.abspath(script)))
 +        with open(script, encoding="utf-8-sig") as f:
 +            code = compile(f.read(), os.path.basename(script), "exec")
 +        sys.settrace(watch)
@@ -3255,7 +4793,9 @@ index 0000000..7884da8
 +        finally:
 +            sys.settrace(None)
 +        n = export(out)
-+        status = "OK %d object(s)" % n if n else "ERROR: the script finished but created no mesh with faces"
++        did = n or w3d_ext.requests or any(hasattr(o, "_original") for o in bpy.context.scene.objects)
++        status = "OK %d object(s)" % n if did else "ERROR: the script finished but created no mesh with faces"
++        status = "\n".join([status] + w3d_ext.requests)
 +    except BaseException as e:  # (also sys.exit inside a script)
 +        line = ""
 +        for frame in traceback.extract_tb(e.__traceback__):
@@ -3359,6 +4899,75 @@ index 0000000..aac0b6a
 +report, _ = run("while True:\n    pass\n")
 +assert "TimeoutError" in report, report
 +print("all bpy tests passed")
+diff --git a/tools/tests/phase1_test.cpp b/tools/tests/phase1_test.cpp
+new file mode 100644
+index 0000000..c4db8df
+--- /dev/null
++++ b/tools/tests/phase1_test.cpp
+@@ -0,0 +1,63 @@
++// g++ -std=c++11 -Imain -Imain/ui/ViewPorts tools/tests/phase1_test.cpp main/io/McpHttp.cpp -lpthread -o /tmp/p1 && /tmp/p1
++#include "EdgePick.h"
++#include "io/McpHttp.h"
++#include <arpa/inet.h>
++#include <pthread.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++using namespace edgepick;
++
++static std::string Echo(const std::string& b) { return b == "note" ? "" : "{\"got\":\"" + b + "\"}"; }
++static std::string gReq, gRes;
++static volatile bool gDone;
++static void* Client(void*) {
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(8799); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    assert(connect(fd, (sockaddr*)&a, sizeof a) == 0);
++    send(fd, gReq.data(), gReq.size(), 0);
++    char b[2048]; ssize_t n; gRes.clear();
++    while ((n = recv(fd, b, sizeof b, 0)) > 0) gRes.append(b, n);
++    close(fd); gDone = true; return 0;
++}
++static std::string Ask(const char* extra, const char* body) {
++    char r[600];
++    snprintf(r, sizeof r, "POST /mcp HTTP/1.1\r\n%sContent-Length: %d\r\n\r\n%s", extra, (int)strlen(body), body);
++    gReq = r; gDone = false;
++    pthread_t t; pthread_create(&t, 0, Client, 0);
++    while (!gDone) { McpHttpPoll(Echo); usleep(1000); }
++    pthread_join(t, 0);
++    return gRes;
++}
++
++int main() {
++    View v = { {0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}, false, 1, 1, 1, 0, 0, 200, 200 };
++    Cand c;
++    P3 a = {-1,0,2}, b = {1,0,2};
++    assert(Test(v, a, b, 100, 103, 10, c) && c.dist > 2.9f && c.dist < 3.1f && c.depth > 1.99f);
++    assert(!Test(v, a, b, 100, 150, 10, c));
++    P3 behind = {0,0,-1}, front = {0,1,2};
++    assert(Test(v, behind, front, 100, 60, 10, c));           // near clipped, not mirrored
++    std::vector<Cand> list;
++    Cand far = c, near = c;
++    far.edge = 1; far.dist = 1; far.depth = 5; near.edge = 2; near.dist = 2; near.depth = 3;
++    list.push_back(far); list.push_back(near);
++    assert(Best(list, 2) == 2);                               // tie in pixels: nearer depth
++    list[1].dist = 9; assert(Best(list, 2) == 1);             // clearly closer on screen
++    list[0].blocked = true; assert(Best(list, 2) == 2);
++    P3 t0 = {-1,-1,1}, t1 = {1,-1,1}, t2 = {0,1,1}, p = {0,0,2};
++    assert(Hides(v, p, t0, t1, t2));
++    P3 on = {0,0,1}; assert(!Hides(v, on, t0, t1, t2));       // the edge's own face
++
++    std::string err;
++    assert(McpHttpStart(false, 8799, "AbC123", 0, err));
++    assert(Ask("Authorization: Bearer AbC123\r\n", "hi").find("{\"got\":\"hi\"}") != std::string::npos);
++    assert(Ask("Authorization: Bearer abc123\r\n", "hi").find("401") != std::string::npos);
++    assert(Ask("", "hi").find("401") != std::string::npos);
++    assert(Ask("Authorization: Bearer AbC123\r\nOrigin: http://x\r\n", "hi").find("403") != std::string::npos);
++    assert(Ask("authorization: bearer AbC123\r\n", "note").find("202") != std::string::npos);
++    McpHttpStop();
++    puts("phase1 tests passed");
++}
 diff --git a/tools/tests/simple_modifiers_test.cpp b/tools/tests/simple_modifiers_test.cpp
 new file mode 100644
 index 0000000..99a7cf5
